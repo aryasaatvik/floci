@@ -1322,8 +1322,9 @@ public class SqsService implements Resettable, ResourceProvider, AccountPurgeabl
             }
         }
 
-        // Standard queue. MessageGroupId is retained for ReceiveMessage to
-        // return (fair queues); it has no effect on standard-queue delivery.
+        // Standard queue. MessageGroupId makes this a fair-queue message: it is returned by
+        // ReceiveMessage and steers receive order away from noisy groups (see
+        // GuardedMessageQueue#claimStandard). It never imposes ordering.
         Instant now = clock.instant();
         Message message = new Message(body, now);
         message.setSenderId(effectiveSenderId);
