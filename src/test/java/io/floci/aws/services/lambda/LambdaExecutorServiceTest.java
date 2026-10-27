@@ -42,6 +42,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -182,6 +183,38 @@ class LambdaExecutorServiceTest {
         versionExecutor.invoke(version, "{}".getBytes(), InvocationType.Event, LambdaInvocationChain.MAX_DEPTH);
 
         verify(warmPool, timeout(5000).atLeastOnce()).acquire(version);
+    }
+
+    @Test
+    void noPhysicalEnvironmentInTime_failsAsEnvironmentTimeoutNotInitError() {
+        when(warmPool.acquire(any())).thenThrow(new LambdaEnvironmentLimiter.AdmissionTimeoutException(4, 15));
+
+        InvokeResult result = executor.invoke(fn, "{}".getBytes(), InvocationType.RequestResponse);
+
+        assertEquals(200, result.getStatusCode());
+        assertEquals("Unhandled", result.getFunctionError());
+        assertTrue(new String(result.getPayload()).contains("\"errorType\":\"Lambda.EnvironmentTimeout\""));
+    }
+
+    @Test
+    void noPhysicalEnvironmentInTime_backsAnAsyncEventOffWithoutSpendingAnAttempt() {
+        ManualRetries retries = new ManualRetries();
+        AsyncInvokeDestinationRouter router = mock(AsyncInvokeDestinationRouter.class);
+        LambdaExecutorService scheduled = registerExecutor(new LambdaExecutorService(warmPool, JacksonConfig.jsonMapper(),
+                concurrencyLimiter, router, null, retries.clock, Duration.ZERO, Duration.ofSeconds(30), retries));
+        when(warmPool.acquire(fn)).thenThrow(new LambdaEnvironmentLimiter.AdmissionTimeoutException(1, 0));
+
+        scheduled.invoke(fn, "{}".getBytes(), InvocationType.Event);
+        // The first attempt runs on the async pool; the backed-off ones are due on the manual clock.
+        await().atMost(Duration.ofSeconds(5)).until(() -> !retries.due.isEmpty());
+        // More refusals than the two retries an event gets: none of them counts.
+        for (int i = 0; i < 4; i++) {
+            retries.due.remove().run();
+        }
+
+        verify(warmPool, times(5)).acquire(fn);
+        assertEquals(1, retries.due.size());
+        verify(router, never()).route(any(), any(), any(), anyInt(), anyInt(), any());
     }
 
     @Test

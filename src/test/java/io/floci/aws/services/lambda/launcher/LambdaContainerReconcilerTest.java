@@ -7,6 +7,7 @@ import com.github.dockerjava.api.model.ContainerMount;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
+import io.floci.aws.services.lambda.LambdaEnvironmentLimiter;
 import io.floci.aws.testutil.LogCapture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -25,6 +26,7 @@ import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -102,6 +104,25 @@ class LambdaContainerReconcilerTest {
                 ContainerStorageHelper.OWNER_LABEL, "deployment-a/4566"));
         verify(list).withLabelFilter(Map.of(ContainerStorageHelper.SERVICE_LABEL, "lambda",
                 "floci_owner_port", "deployment-a/4566"));
+    }
+
+    @Test
+    void aLeftoverHoldsARetiringSlotUntilItsRemovalIsConfirmed() {
+        LambdaEnvironmentLimiter limiter = new LambdaEnvironmentLimiter();
+        reconciler.countIn(limiter);
+        Container stuck = container("stuck", Map.of());
+        Container populator = container("populator",
+                Map.of(ContainerStorageHelper.COMPONENT_LABEL, LambdaDockerLabels.CODE_POPULATOR));
+        when(list.exec()).thenReturn(List.of(stuck, populator));
+        doThrow(new RuntimeException("daemon busy")).doNothing().when(lifecycle).removeIfExistsStrict("stuck", true);
+
+        reconciler.reconcile();
+
+        // The populator is not an execution environment; the stuck one stays counted.
+        assertEquals(1, limiter.status().retiring());
+        // No cold start comes along to retry, so the reconciler does it itself.
+        await().atMost(Duration.ofSeconds(10)).until(() -> limiter.status().total() == 0);
+        verify(lifecycle, times(2)).removeIfExistsStrict("stuck", true);
     }
 
     @Test

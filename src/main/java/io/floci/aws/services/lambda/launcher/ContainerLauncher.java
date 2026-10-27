@@ -26,6 +26,7 @@ import io.floci.aws.services.efs.EfsVolumeMount;
 import io.floci.aws.services.efs.model.AccessPointDescription;
 import io.floci.aws.services.iam.model.SessionCreds;
 import io.floci.aws.services.lambda.HotReloadPathPolicy;
+import io.floci.aws.services.lambda.LambdaEnvironmentLimiter;
 import io.floci.aws.services.lambda.LambdaLayerService;
 import io.floci.aws.services.lambda.LambdaLogDestinations;
 import io.floci.aws.services.lambda.model.ContainerState;
@@ -206,6 +207,12 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
 
     public void removeLeftoverContainers() {
         containerReconciler.reconcile();
+    }
+
+    /** Leftover environments count against the physical cap until they are removed. */
+    @Inject
+    void countLeftoversIn(LambdaEnvironmentLimiter environmentLimiter) {
+        containerReconciler.countIn(environmentLimiter);
     }
 
     @Override

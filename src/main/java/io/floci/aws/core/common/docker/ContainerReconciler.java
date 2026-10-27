@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /** Removes owned Docker leftovers, retaining each caller's run-label eligibility policy. */
@@ -32,6 +33,13 @@ public final class ContainerReconciler {
      * Each failed listing or removal warns once, then logs at DEBUG until it recovers.
      */
     public synchronized boolean reconcile(Map<String, String> filter, Predicate<Container> isLeftover) {
+        return reconcile(filter, isLeftover, _ -> {
+        });
+    }
+
+    /** {@link #reconcile(Map, Predicate)}, reporting each container whose removal Docker confirmed. */
+    public synchronized boolean reconcile(Map<String, String> filter, Predicate<Container> isLeftover,
+                                          Consumer<Container> removed) {
         if (!filter.containsKey(ContainerStorageHelper.SERVICE_LABEL)
                 || !filter.containsKey(ContainerStorageHelper.OWNER_LABEL)) {
             throw new IllegalArgumentException("Container reconciliation requires service and owner labels");
@@ -61,6 +69,7 @@ public final class ContainerReconciler {
             try {
                 lifecycleManager.removeIfExistsStrict(container.getId(), true);
                 removalFailuresReported.remove(container.getId());
+                removed.accept(container);
                 log.infov("Removed {0} container {1} left by a previous run",
                         filter.get(ContainerStorageHelper.SERVICE_LABEL), container.getId());
             } catch (RuntimeException failure) {

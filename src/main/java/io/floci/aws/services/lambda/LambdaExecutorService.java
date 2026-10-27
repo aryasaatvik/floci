@@ -324,7 +324,15 @@ public class LambdaExecutorService implements Resettable {
 
         LambdaConcurrencyLimiter.Permit permit = concurrencyLimiter.acquire(latest(lambdaService, fn));
         try {
-            return executeSync(fn, payload, requestId, clientContext, invokedQualifier, listener, traceId, logTail);
+            try {
+                return executeSync(fn, payload, requestId, clientContext, invokedQualifier, listener, traceId, logTail);
+            } catch (LambdaEnvironmentLimiter.AdmissionTimeoutException
+                     | LambdaEnvironmentLimiter.AdmissionInterruptedException e) {
+                // The invocation never reached an environment, so it is not an init failure.
+                LOG.warnv("No physical environment for function {0}: {1}", fn.getFunctionName(), e.getMessage());
+                return new InvokeResult(200, "Unhandled",
+                        buildErrorPayload(e.getMessage(), "Lambda.EnvironmentTimeout"), null, requestId);
+            }
         } finally {
             permit.close();
         }
@@ -400,8 +408,9 @@ public class LambdaExecutorService implements Resettable {
         InvokeResult result;
         try (permit) {
             result = executeSync(event.fn(), event.payload(), event.requestId(), null, event.invokedQualifier(), null, null, false);
-        } catch (DockerCapacityExceededException throttled) {
-            // Lambda's Docker budget is full: backed off like a throttled event, which it is to the caller.
+        } catch (DockerCapacityExceededException | LambdaEnvironmentLimiter.AdmissionTimeoutException throttled) {
+            // Lambda's Docker budget or the physical environment cap is full: backed off like a
+            // throttled event, without spending an attempt.
             schedule(event, throttledWaitMs, attempt, previous, Math.min(throttledWaitMs * 2, throttledRetryMaxWaitMs));
             return;
         } catch (RuntimeException e) {
@@ -494,6 +503,9 @@ public class LambdaExecutorService implements Resettable {
             if (handle == null) {
                 handle = warmPool.acquire(fn);
             }
+        } catch (LambdaEnvironmentLimiter.AdmissionTimeoutException
+                 | LambdaEnvironmentLimiter.AdmissionInterruptedException e) {
+            throw e;
         } catch (Exception e) {
             DockerCapacityExceededException overBudget = DockerCapacityExceededException.findIn(e);
             if (overBudget != null) {
