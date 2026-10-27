@@ -76,6 +76,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
@@ -335,7 +336,9 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
             }
         }
         applyDockerFlags(specBuilder, dockerFlags);
+        // After the configured flags, so a flag cannot relabel the container's owner or function.
         specBuilder.withLabels(containerReconciler.ownershipLabels());
+        specBuilder.withLabels(LambdaDockerLabels.of(fn, LambdaDockerLabels.EXECUTION));
 
         specBuilder.withEmbeddedDns();
         // A container image's runtime is its own, Java as likely as any.
@@ -852,7 +855,6 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
     // `docker volume prune` would otherwise still read as "populated" here even though Docker has
     // nothing under that name, silently mounting an empty /var/task into the next container.
     // ensureCodeVolume re-checks lifecycleManager.volumeExists() rather than trusting this alone.
-    private static final String CODE_VOLUME_MARKER_DIR = "lambda-codevol-markers";
     private static final String NAMESPACE_LABEL = "floci_namespace";
     private final Set<String> populatedCodeVolumes = ConcurrentHashMap.newKeySet();
     // Deliberately never pruned: removing an entry while a caller elsewhere still held a reference
@@ -1088,7 +1090,7 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
     }
 
     void populateCodeVolume(String volName, LambdaFunction fn, String image) {
-        lifecycleManager.ensureVolume(volName);
+        lifecycleManager.ensureVolume(volName, codeVolumeLabels(fn));
         String shortId = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
         // A minimal helper container (sleep) with the volume mounted read-write at /var/task; we
         // tar-copy the code into it, then discard it — the data persists in the volume.
@@ -1098,7 +1100,11 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
                 .withEnv(List.of())
                 .withEntrypoint(List.of("sleep"))
                 .withCmd(List.of("3600"))
+                .withLabels(ContainerStorageHelper.resourceIdentityLabels("lambda", fn.getFunctionName(),
+                        AwsArnUtils.accountOrDefault(fn.getFunctionArn(), config.defaultAccountId()),
+                        regionResolver.regionOf(fn.getFunctionArn())))
                 .withLabels(containerReconciler.ownershipLabels())
+                .withLabels(LambdaDockerLabels.of(fn, LambdaDockerLabels.CODE_POPULATOR))
                 .withNamedVolume(volName, TASK_DIR, false);
         ContainerSpec helperSpec = helperBuilder.build();
         // Gate the heavy work (helper create + ~90MB tar copy) so a burst of first-time populates
@@ -1123,12 +1129,50 @@ public class ContainerLauncher implements LambdaRuntimeLauncher {
         }
     }
 
+    private Map<String, String> codeVolumeLabels(LambdaFunction fn) {
+        Map<String, String> labels = ContainerStorageHelper.resourceIdentityLabels("lambda", fn.getFunctionName(),
+                AwsArnUtils.accountOrDefault(fn.getFunctionArn(), config.defaultAccountId()),
+                regionResolver.regionOf(fn.getFunctionArn()));
+        labels.put(ContainerStorageHelper.OWNER_LABEL, ContainerStorageHelper.ownerIdentity(config));
+        labels.put(ContainerStorageHelper.INSTANCE_LABEL, containerReconciler.ownership().instanceId());
+        labels.putAll(LambdaDockerLabels.of(fn, LambdaDockerLabels.CODE_VOLUME));
+        return labels;
+    }
+
+    /**
+     * Removes this deployment's code volumes that none of {@code functions} mounts. The superseded
+     * sweep knows only the volumes this process resolved, so a volume left by an earlier process
+     * would otherwise stay for good. A volume under this owner label that another data directory created
+     * stays. Docker refuses to remove a volume a container still holds.
+     */
+    void removeUnusedCodeVolumes(List<LambdaFunction> functions) {
+        Set<String> mounted = functions.stream()
+                .filter(fn -> !fn.isHotReload() && fn.getCodeLocalPath() != null)
+                .map(fn -> codeVolumeName(config, fn))
+                .collect(Collectors.toSet());
+        Map<String, String> owned = Map.of(
+                ContainerStorageHelper.SERVICE_LABEL, "lambda",
+                ContainerStorageHelper.OWNER_LABEL, ContainerStorageHelper.ownerIdentity(config),
+                ContainerStorageHelper.COMPONENT_LABEL, LambdaDockerLabels.CODE_VOLUME);
+        lifecycleManager.listVolumesByLabels(owned).forEach((volName, labels) -> {
+            if (mounted.contains(volName)) {
+                return;
+            }
+            if (!containerReconciler.ownership().created(labels, Stream.of(volName))) {
+                LOG.infov("Leaving code volume {0}: it has this owner label, but this data directory "
+                        + "did not create it", volName);
+            } else if (lifecycleManager.removeVolume(volName)) {
+                LOG.infov("Removed code volume {0}: no function version mounts it", volName);
+            }
+        });
+    }
+
     // A code volume survives an emulator restart, but the in-process populatedCodeVolumes set does not.
     // A persisted completion marker lets a later run recognize an already-populated, content-addressed
     // volume and skip re-copying its files. The marker is stored under storage.persistent-path
     // regardless of storage mode; reuse still requires the independently persisted Docker volume.
     private Path codeVolumeMarkerPath(String volName) {
-        return Path.of(config.storage().persistentPath(), CODE_VOLUME_MARKER_DIR, volName);
+        return Path.of(config.storage().persistentPath(), LambdaDockerOwnership.CODE_VOLUME_MARKER_DIR, volName);
     }
 
     /**

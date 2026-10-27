@@ -50,6 +50,8 @@ public final class ContainerStorageHelper {
     public static final String REGION_LABEL = FlociLabels.REGION;
     /** The label carrying {@link #ownerIdentity(EmulatorConfig)}. */
     public static final String OWNER_LABEL = FlociLabels.OWNER;
+    /** The data directory that created a Lambda container or code volume, which its owner label cannot tell. */
+    public static final String INSTANCE_LABEL = FlociLabels.key("instance");
     /** Names a Floci-internal part that backs no single emulated resource on its own. */
     public static final String COMPONENT_LABEL = FlociLabels.key("component");
     /** The Floci process run that created an ECS container. */
@@ -198,6 +200,7 @@ public final class ContainerStorageHelper {
         Set<String> keys = new LinkedHashSet<>(FlociLabels.reservedKeys());
         keys.addAll(CONTAINER_LABEL_ALIASES.keys());
         keys.addAll(NETWORK_LABEL_ALIASES.keys());
+        keys.add(INSTANCE_LABEL);
         return Set.copyOf(keys);
     }
 

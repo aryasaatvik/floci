@@ -72,6 +72,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.junit.jupiter.MockitoSettings;
+import org.mockito.quality.Strictness;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -749,14 +751,20 @@ class ContainerLauncherTest {
         assertEquals("4566", spec.labels().get("io.floci.owner"));
         assertNotNull(spec.labels().get("io.floci.lambda.run"));
         assertNotEquals("forged", spec.labels().get("io.floci.lambda.run"));
-        assertEquals(Map.of(
-                "io.floci", "aws",
-                "io.floci.service", "lambda",
-                "io.floci.resource-id", "standard-fn",
-                "io.floci.account", "222222222222",
-                "io.floci.region", "us-west-2",
-                "io.floci.owner", "4566",
-                "io.floci.lambda.run", spec.labels().get("io.floci.lambda.run")),
+        assertEquals(Map.ofEntries(
+                Map.entry("io.floci", "aws"),
+                Map.entry("io.floci.service", "lambda"),
+                Map.entry("io.floci.resource-id", "standard-fn"),
+                Map.entry("io.floci.account", "222222222222"),
+                Map.entry("io.floci.region", "us-west-2"),
+                Map.entry("io.floci.owner", "4566"),
+                Map.entry("io.floci.instance", new LambdaDockerOwnership(config).instanceId()),
+                Map.entry("io.floci.lambda.run", spec.labels().get("io.floci.lambda.run")),
+                Map.entry("io.floci.component", "execution"),
+                Map.entry("io.floci.lambda.function", "standard-fn"),
+                Map.entry("io.floci.lambda.code", "0"),
+                Map.entry("io.floci.lambda.environment",
+                        "arn:aws:lambda:us-west-2:222222222222:function:standard-fn")),
                 spec.labels());
     }
 
@@ -2057,7 +2065,7 @@ class ContainerLauncherTest {
                 "/var/task should be copied exactly once (into the populate helper)");
         // Two creates: the helper + the real container. The helper is discarded.
         verify(lifecycleManager, times(2)).create(any());
-        verify(lifecycleManager, atLeastOnce()).ensureVolume(any());
+        verify(lifecycleManager, atLeastOnce()).ensureVolume(any(), anyMap());
         verify(lifecycleManager).stopAndRemove("helper-123", null, 0);
         verify(lifecycleManager, never()).stopAndRemoveStrict(any(), any());
         InOrder order = inOrder(lifecycleManager);
@@ -2068,6 +2076,85 @@ class ContainerLauncherTest {
         // (see the cleanupSupersededVolumes tests below for the deferred sweep; this fn has no
         // prior volume to supersede, since it's the fn's first deploy here).
         verify(lifecycleManager, never()).removeVolume(any());
+    }
+
+    @Test
+    void launchFunction_labelsTheContainersAndCodeVolumeWithTheirFunction() throws Exception {
+        Path codePath = Files.createDirectory(tempDir.resolve("labelled-code"));
+        Files.write(codePath.resolve("bundle.bin"), new byte[8 * 1024]);
+        String arn = "arn:aws:lambda:us-east-1:111122223333:function:labelled-fn";
+        LambdaFunction fn = new LambdaFunction();
+        fn.setFunctionName("labelled-fn");
+        fn.setFunctionArn(arn);
+        fn.setRuntime("nodejs20.x");
+        fn.setHandler("index.handler");
+        fn.setCodeLocalPath(codePath.toString());
+        fn.setCodeSha256("labelled-sha");
+        when(lifecycleManager.create(any())).thenReturn("helper-123", "container-123");
+
+        withLoweredCodeVolumeThreshold(() -> launcher.launch(fn));
+
+        ArgumentCaptor<ContainerSpec> specs = ArgumentCaptor.forClass(ContainerSpec.class);
+        verify(lifecycleManager, times(2)).create(specs.capture());
+        assertEquals(List.of("code-populator", "execution"), specs.getAllValues().stream()
+                .map(spec -> spec.labels().get("io.floci.component")).toList());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, String>> volume = ArgumentCaptor.forClass(Map.class);
+        verify(lifecycleManager, atLeastOnce()).ensureVolume(anyString(), volume.capture());
+        assertEquals("code-volume", volume.getValue().get("io.floci.component"));
+        Stream.concat(specs.getAllValues().stream().map(ContainerSpec::labels), Stream.of(volume.getValue()))
+                .forEach(labels -> {
+                    assertEquals("lambda", labels.get("io.floci.service"));
+                    assertEquals("111122223333", labels.get("io.floci.account"));
+                    assertEquals("us-east-1", labels.get("io.floci.region"));
+                    assertEquals("labelled-fn", labels.get("io.floci.resource-id"));
+                    assertEquals("labelled-fn", labels.get("io.floci.lambda.function"));
+                    assertEquals("labelled-sha", labels.get("io.floci.lambda.code"));
+                    assertEquals(arn, labels.get("io.floci.lambda.environment"));
+                    assertEquals("4566", labels.get("io.floci.owner"));
+                    assertEquals(new LambdaDockerOwnership(config).instanceId(), labels.get("io.floci.instance"));
+                });
+    }
+
+    @Test
+    @MockitoSettings(strictness = Strictness.LENIENT) // no launch, so the launch stubs stay unused
+    void removeUnusedCodeVolumes_keepsTheVolumesFunctionsStillMount() throws Exception {
+        LambdaFunction fn = new LambdaFunction();
+        fn.setFunctionName("kept-fn");
+        fn.setRuntime("nodejs20.x");
+        fn.setCodeLocalPath(tempDir.resolve("kept").toString());
+        fn.setCodeSha256("kept-sha");
+        String mounted = ContainerLauncher.codeVolumeName(config, fn);
+        Map<String, String> ours = Map.of("io.floci.instance", new LambdaDockerOwnership(config).instanceId());
+        when(lifecycleManager.listVolumesByLabels(Map.of(
+                "io.floci.service", "lambda",
+                "io.floci.owner", "4566",
+                "io.floci.component", "code-volume")))
+                .thenReturn(Map.of(mounted, ours, "superseded-volume", ours));
+
+        launcher.removeUnusedCodeVolumes(List.of(fn));
+
+        verify(lifecycleManager).removeVolume("superseded-volume");
+        verify(lifecycleManager, never()).removeVolume(mounted);
+    }
+
+    @Test
+    @MockitoSettings(strictness = Strictness.LENIENT) // no launch, so the launch stubs stay unused
+    void removeUnusedCodeVolumes_leavesTheVolumesThisDataDirectoryDidNotCreate() throws Exception {
+        Path markers = Files.createDirectories(tempDir.resolve(LambdaDockerOwnership.CODE_VOLUME_MARKER_DIR));
+        Files.createFile(markers.resolve("populated-before-the-label"));
+        Files.createFile(markers.resolve("shared-name"));
+        Map<String, String> peer = Map.of("io.floci.instance", "another-data-directory");
+        when(lifecycleManager.listVolumesByLabels(any())).thenReturn(Map.of(
+                "peer-volume", peer,
+                "shared-name", peer,
+                "unstamped-unknown", Map.of(),
+                "populated-before-the-label", Map.of()));
+
+        launcher.removeUnusedCodeVolumes(List.of());
+
+        verify(lifecycleManager).removeVolume("populated-before-the-label");
+        verify(lifecycleManager).removeVolume(anyString());
     }
 
     @Test
@@ -2119,7 +2206,7 @@ class ContainerLauncherTest {
         fn.setCodeSha256("leak-fn-sha-v1");
 
         // The code-volume populate fails (daemon under load), before any container is created.
-        doThrow(new RuntimeException("docker daemon busy")).when(lifecycleManager).ensureVolume(any());
+        doThrow(new RuntimeException("docker daemon busy")).when(lifecycleManager).ensureVolume(any(), anyMap());
 
         withLoweredCodeVolumeThreshold(() -> {
             assertThrows(RuntimeException.class, () -> launcher.launch(fn));

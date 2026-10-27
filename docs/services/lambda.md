@@ -936,12 +936,26 @@ Configuration resource reads and `ListFunctionsByCodeSigningConfig` return
 !!! note "Cleanup after an unclean Docker shutdown"
     At startup, Floci removes running and exited Lambda containers left by a previous run,
     including temporary code-copy helpers. Cleanup is scoped to the Docker resource namespace
-    and Floci API port, and preserves containers from the current run and named code volumes.
+    and Floci API port, and preserves containers from the current run.
     If Docker is unavailable or removal fails, the next cold start retries cleanup.
 
-    This applies to containers created with ownership and run labels. Containers from older
-    versions without those labels are left alone because their deployment cannot be identified
-    safely. Use distinct `FLOCI_DOCKER_RESOURCE_NAMESPACE` values for deployments sharing a daemon.
+    Once persisted functions are loaded, Floci also removes this deployment's code volumes that no
+    function version mounts.
+
+    This applies to containers that carry the ownership label and either a run label or
+    `io.floci.lambda.function`. The ownership label is only the namespace and API port, so both
+    sweeps also require that this data directory created the resource. Floci keeps a random id in
+    `<persistent-path>/lambda-instance-id` and writes it to `io.floci.instance` on its containers
+    and code volumes. A resource with no `io.floci.instance`, from an earlier version, counts only
+    when it is, or mounts, a code volume this data directory populated. Everything else is left
+    alone and logged, so it has to be removed by hand: another Floci's resources, and after the
+    data directory is deleted or without a persisted one, this deployment's own earlier ones.
+    Use distinct `FLOCI_DOCKER_RESOURCE_NAMESPACE` values for deployments sharing a daemon.
+
+    Execution containers, code-copy helpers and code volumes also carry
+    `io.floci.lambda.function`, `io.floci.lambda.code` (the version's `CodeSha256`) and
+    `io.floci.lambda.environment` (the function version's ARN), with `io.floci.component` set to
+    `execution`, `code-populator` or `code-volume`.
 
     If two deployments must share the same namespace and API port, set
     `FLOCI_SERVICES_LAMBDA_RECONCILE_CONTAINERS_ON_STARTUP=false` to disable both startup cleanup

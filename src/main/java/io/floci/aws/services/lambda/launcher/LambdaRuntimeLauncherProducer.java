@@ -74,7 +74,7 @@ public class LambdaRuntimeLauncherProducer {
         return docker.get();
     }
 
-    private static String requireValidExecutor(EmulatorConfig config) {
+    static String requireValidExecutor(EmulatorConfig config) {
         String executor = config.services().lambda().executor().trim().toLowerCase(Locale.ROOT);
         if (!executor.equals("docker") && !executor.equals("kubernetes") && !executor.equals("process")) {
             throw new IllegalArgumentException(

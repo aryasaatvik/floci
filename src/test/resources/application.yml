@@ -137,7 +137,8 @@ floci:
   docker:
     log-max-size: "10m"
     log-max-file: "3"
-    resource-namespace: ""
+    # A run on a shared Docker daemon must not take a running Floci's containers and volumes for leftovers.
+    resource-namespace: "floci-test"
     pool-gauge-interval-seconds: 0  # no pool gauge lines in test output
 
   services:

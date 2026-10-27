@@ -235,6 +235,8 @@ class LambdaImageConfigTest {
         @Mock RuntimeApiServer runtimeApiServer;
         @Mock DockerClient dockerClient;
 
+        @TempDir Path dataDirectory;
+
         ContainerLauncher launcher;
 
         @BeforeEach
@@ -243,8 +245,12 @@ class LambdaImageConfigTest {
             EmulatorConfig.LambdaServiceConfig lambda = mock(EmulatorConfig.LambdaServiceConfig.class);
             EmulatorConfig.DockerConfig docker = mock(EmulatorConfig.DockerConfig.class);
 
+            EmulatorConfig.StorageConfig storage = mock(EmulatorConfig.StorageConfig.class);
+
             when(config.services()).thenReturn(services);
             when(services.lambda()).thenReturn(lambda);
+            lenient().when(config.storage()).thenReturn(storage);
+            lenient().when(storage.persistentPath()).thenReturn(dataDirectory.toString());
             when(lambda.dockerNetwork()).thenReturn(Optional.empty());
             when(config.docker()).thenReturn(docker);
             when(docker.logMaxSize()).thenReturn("10m");

@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Manages Docker container lifecycle operations including create, start, stop, and remove.
@@ -1210,6 +1211,25 @@ public class ContainerLifecycleManager {
                 .exec();
         LOG.debugv("Created volume {0}", volumeName);
         return true;
+    }
+
+    /**
+     * The labels, by name, of the volumes carrying every one of {@code labels}, rechecked in case the filter
+     * was ignored.
+     */
+    public Map<String, Map<String, String>> listVolumesByLabels(Map<String, String> labels) {
+        ListVolumesResponse response = dockerClient.listVolumesCmd()
+                .withFilter("label", labels.entrySet().stream()
+                        .map(entry -> entry.getKey() + "=" + entry.getValue()).toList())
+                .exec();
+        List<InspectVolumeResponse> volumes = response == null ? null : response.getVolumes();
+        if (volumes == null) {
+            return Map.of();
+        }
+        return volumes.stream()
+                .filter(volume -> volume.getLabels() != null
+                        && volume.getLabels().entrySet().containsAll(labels.entrySet()))
+                .collect(Collectors.toMap(InspectVolumeResponse::getName, InspectVolumeResponse::getLabels));
     }
 
     /**

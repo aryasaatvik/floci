@@ -3,15 +3,21 @@ package io.floci.aws.services.lambda.launcher;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.ListContainersCmd;
 import com.github.dockerjava.api.model.Container;
+import com.github.dockerjava.api.model.ContainerMount;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.testutil.LogCapture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +31,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.Mockito.*;
 
 class LambdaContainerReconcilerTest {
+
+    @TempDir
+    Path dataDirectory;
 
     private ContainerLifecycleManager lifecycle;
     private ListContainersCmd list;
@@ -43,6 +52,9 @@ class LambdaContainerReconcilerTest {
         when(config.services()).thenReturn(services);
         when(services.lambda()).thenReturn(lambda);
         when(lambda.reconcileContainersOnStartup()).thenReturn(true);
+        EmulatorConfig.StorageConfig storage = mock(EmulatorConfig.StorageConfig.class);
+        when(config.storage()).thenReturn(storage);
+        when(storage.persistentPath()).thenReturn(dataDirectory.toString());
         lifecycle = mock(ContainerLifecycleManager.class);
         DockerClient client = mock(DockerClient.class);
         list = mock(ListContainersCmd.class, RETURNS_SELF);
@@ -90,6 +102,21 @@ class LambdaContainerReconcilerTest {
                 ContainerStorageHelper.OWNER_LABEL, "deployment-a/4566"));
         verify(list).withLabelFilter(Map.of(ContainerStorageHelper.SERVICE_LABEL, "lambda",
                 "floci_owner_port", "deployment-a/4566"));
+    }
+
+    @Test
+    void removesOwnedEnvironmentsThatNameAFunctionButCarryNoRunLabel() {
+        Container preRunLabel = container("pre-run-label", Map.of(LambdaDockerLabels.FUNCTION, "orders"));
+        preRunLabel.getLabels().remove(LambdaContainerReconciler.RUN_LABEL);
+        Container sibling = container("sibling", Map.of(LambdaDockerLabels.FUNCTION, "orders",
+                ContainerStorageHelper.OWNER_LABEL, "deployment-b/4566"));
+        sibling.getLabels().remove(LambdaContainerReconciler.RUN_LABEL);
+        when(list.exec()).thenReturn(List.of(preRunLabel, sibling));
+
+        reconciler.reconcile();
+
+        verify(lifecycle).removeIfExistsStrict("pre-run-label", true);
+        verify(lifecycle, never()).removeIfExistsStrict("sibling", true);
     }
 
     @Test
@@ -166,11 +193,62 @@ class LambdaContainerReconcilerTest {
         assertSame(failure, records.getFirst().getThrown());
     }
 
-    private static Container container(String id, Map<String, String> overrides) {
+    @Test
+    void leavesTheContainersAnotherDataDirectoryCreatedUnderTheSameOwner() {
+        Container peerRun = container("peer-run", Map.of(ContainerStorageHelper.INSTANCE_LABEL, "another-data-directory"));
+        Container peerPreRunLabel = container("peer-pre-run-label", Map.of(LambdaDockerLabels.FUNCTION, "orders"));
+        peerPreRunLabel.getLabels().remove(LambdaContainerReconciler.RUN_LABEL);
+        peerPreRunLabel.getLabels().remove(ContainerStorageHelper.INSTANCE_LABEL);
+        when(list.exec()).thenReturn(List.of(peerRun, peerPreRunLabel));
+
+        reconciler.reconcile();
+
+        verify(lifecycle, never()).removeIfExistsStrict(anyString(), anyBoolean());
+    }
+
+    @Test
+    void anUnstampedContainerIsOursOnlyWhenItMountsACodeVolumeWePopulated() throws IOException {
+        Path markers = Files.createDirectories(dataDirectory.resolve(LambdaDockerOwnership.CODE_VOLUME_MARKER_DIR));
+        Files.createFile(markers.resolve("floci-code-ours"));
+        Container ours = unstamped("ours", "floci-code-ours");
+        Container theirs = unstamped("theirs", "floci-code-theirs");
+        Container stamped = unstamped("stamped", "floci-code-ours");
+        stamped.getLabels().put(ContainerStorageHelper.INSTANCE_LABEL, "another-data-directory");
+        when(list.exec()).thenReturn(List.of(ours, theirs, stamped));
+
+        reconciler.reconcile();
+
+        verify(lifecycle).removeIfExistsStrict("ours", true);
+        verify(lifecycle, never()).removeIfExistsStrict("theirs", true);
+        verify(lifecycle, never()).removeIfExistsStrict("stamped", true);
+    }
+
+    @Test
+    void theInstanceIdSurvivesARestartAndDiffersBetweenDataDirectories(@TempDir Path other) {
+        String id = reconciler.ownershipLabels().get(ContainerStorageHelper.INSTANCE_LABEL);
+        assertEquals(id, new LambdaContainerReconciler(config, lifecycle).ownership().instanceId());
+
+        when(config.storage().persistentPath()).thenReturn(other.toString());
+
+        assertNotEquals(id, new LambdaContainerReconciler(config, lifecycle).ownership().instanceId());
+    }
+
+    private Container unstamped(String id, String mountedVolume) {
+        Container container = container(id, Map.of());
+        container.getLabels().remove(ContainerStorageHelper.INSTANCE_LABEL);
+        ContainerMount mount = mock(ContainerMount.class);
+        when(mount.getName()).thenReturn(mountedVolume);
+        when(container.getMounts()).thenReturn(List.of(mount));
+        return container;
+    }
+
+    /** A container of an earlier run of this data directory, unless {@code overrides} says otherwise. */
+    private Container container(String id, Map<String, String> overrides) {
         Container container = mock(Container.class);
         Map<String, String> labels = new HashMap<>(Map.of(
                 ContainerStorageHelper.SERVICE_LABEL, "lambda",
                 ContainerStorageHelper.OWNER_LABEL, "deployment-a/4566",
+                ContainerStorageHelper.INSTANCE_LABEL, reconciler.ownership().instanceId(),
                 LambdaContainerReconciler.RUN_LABEL, "previous-run"));
         labels.putAll(overrides);
         when(container.getId()).thenReturn(id);
