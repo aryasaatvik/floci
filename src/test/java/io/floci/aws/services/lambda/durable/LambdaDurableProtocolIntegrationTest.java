@@ -3,11 +3,13 @@ package io.floci.aws.services.lambda.durable;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.lambda.durable.DurableFunctionInvoker.DurableInvocationResult;
 import io.floci.aws.services.lambda.durable.ScriptedDurableFunctionInvoker.Invocation;
+import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.floci.aws.testing.S3EnforceAuthProfile;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import io.restassured.response.Response;
 import jakarta.inject.Inject;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
@@ -15,6 +17,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -53,6 +56,11 @@ class LambdaDurableProtocolIntegrationTest {
     @Inject
     DurableExecutionService executions;
 
+    @BeforeAll
+    static void configureContentTypes() {
+        RestAssuredJsonUtils.configureAwsContentTypes();
+    }
+
     @BeforeEach
     void createFunctionAndDrainInvocations() {
         given()
@@ -71,6 +79,56 @@ class LambdaDurableProtocolIntegrationTest {
         .then()
             .statusCode(anyOf(is(201), is(409)));
         invoker.drain();
+    }
+
+    @Test
+    void statusChangesReachAQueueThroughAnEventBridgeRule() throws Exception {
+        String queueUrl = awsJson("application/x-amz-json-1.0", "AmazonSQS.CreateQueue",
+                "{\"QueueName\":\"durable-status-events\"}").jsonPath().getString("QueueUrl");
+        String queueArn = awsJson("application/x-amz-json-1.0", "AmazonSQS.GetQueueAttributes",
+                "{\"QueueUrl\":\"" + queueUrl + "\",\"AttributeNames\":[\"QueueArn\"]}")
+                .jsonPath().getString("Attributes.QueueArn");
+        awsJson("application/x-amz-json-1.1", "AWSEvents.PutRule", """
+                {"Name": "durable-status", "EventPattern": "{\\"source\\":[\\"aws.lambda\\"],\\"detail-type\\":[\\"Durable Execution Status Change\\"],\\"detail\\":{\\"durableExecutionName\\":[\\"status-events-1\\"]}}"}
+                """);
+        awsJson("application/x-amz-json-1.1", "AWSEvents.PutTargets",
+                "{\"Rule\":\"durable-status\",\"Targets\":[{\"Id\":\"queue\",\"Arn\":\"" + queueArn + "\"}]}");
+
+        Response accepted = given()
+                .header("X-Amz-Invocation-Type", "Event")
+                .header("X-Amz-Durable-Execution-Name", "status-events-1")
+                .body("{}")
+                .post(LAMBDA + "/functions/" + FUNCTION + ":$LATEST/invocations");
+        String arn = accepted.getHeader("X-Amz-Durable-Execution-Arn");
+        Invocation invocation = invoker.awaitInvocation(Duration.ofSeconds(30));
+        invocation.response().complete(handlerResponse("{\"Status\": \"SUCCEEDED\", \"Result\": \"{}\"}"));
+        executions.awaitCompletion(arn).get(30, TimeUnit.SECONDS);
+
+        List<String> statuses = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (statuses.size() < 2 && System.nanoTime() < deadline) {
+            List<String> bodies = awsJson("application/x-amz-json-1.0", "AmazonSQS.ReceiveMessage",
+                    "{\"QueueUrl\":\"" + queueUrl + "\",\"MaxNumberOfMessages\":10,\"WaitTimeSeconds\":1}")
+                    .jsonPath().getList("Messages.Body", String.class);
+            for (String body : bodies == null ? List.<String>of() : bodies) {
+                JsonNode event = MAPPER.readTree(body);
+                assertEquals(arn, event.get("detail").get("durableExecutionArn").asString());
+                statuses.add(event.get("detail").get("status").asString());
+            }
+        }
+        assertEquals(List.of("RUNNING", "SUCCEEDED"), statuses.stream().sorted().toList());
+    }
+
+    private static Response awsJson(String contentType, String target, String body) {
+        return given()
+                .contentType(contentType)
+                .header("X-Amz-Target", target)
+                .body(body)
+        .when()
+                .post("/")
+        .then()
+                .statusCode(200)
+                .extract().response();
     }
 
     @Test
