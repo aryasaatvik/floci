@@ -270,6 +270,7 @@ public class LambdaExecutorService implements Resettable {
     private InvokeResult invoke(LambdaFunction fn, byte[] payload, InvocationType type, int chainDepth,
                                 String invokedQualifier, String clientContext, String requestId,
                                 ResponseStreamListener listener, String traceId, boolean logTail) {
+        WarmPool.requireInvocable(fn);
         if (type == InvocationType.DryRun) {
             return new InvokeResult(204, null, new byte[0], null, requestId);
         }
@@ -507,6 +508,8 @@ public class LambdaExecutorService implements Resettable {
                  | LambdaEnvironmentLimiter.AdmissionInterruptedException e) {
             throw e;
         } catch (Exception e) {
+            // A deletion that raced the acquisition is AWS's 404, not an init failure.
+            WarmPool.requireInvocable(fn);
             DockerCapacityExceededException overBudget = DockerCapacityExceededException.findIn(e);
             if (overBudget != null) {
                 // Out of Floci's Docker budget for Lambda is AWS's throttle, not a function error.

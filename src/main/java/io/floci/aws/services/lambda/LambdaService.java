@@ -1540,8 +1540,9 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             return false;
         }
         synchronized (lockForConcurrencyOp(fn.getFunctionArn())) {
+            WarmPool.requireInvocable(fn);
+            warmPool.deleteFunctions(List.of(version.get()));
             warmPool.deleteProvisionedQualifier(fn, qualifier);
-            warmPool.drainEnvironment(version.get());
             synchronized (lockForPolicyMutation(fn.getFunctionArn())) {
                 functionStore.deleteVersion(region, name, qualifier);
                 dropQualifierStatements(region, name, qualifier);
@@ -1567,12 +1568,6 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         LambdaFunction fn = getFunction(region, functionName); // throws 404 if not found
         functionName = fn.getFunctionName();
         String arn = fn.getFunctionArn();
-        // Before the drain and anything is deleted, so no queued or running event starts a container for,
-        // or reports on, a function being removed.
-        if (executorService != null) {
-            executorService.dropPending(fn);
-        }
-        warmPool.drainFunction(functionName);
         // Take the same per-function lock used by Put/DeleteFunctionConcurrency
         // so a concurrent concurrency mutation cannot interleave with the
         // limiter reset and store delete and leave the two views out of sync.
@@ -1581,6 +1576,18 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         // object, letting a follow-up request allocate a fresh lock and run
         // in parallel — the very serialization this map exists to prevent.
         synchronized (lockForConcurrencyOp(arn)) {
+            WarmPool.requireInvocable(fn);
+            // Before the drain and anything is deleted, so no queued or running event starts a
+            // container for, or reports on, a function being removed.
+            if (executorService != null) {
+                executorService.dropPending(fn);
+            }
+            // Fence every version before anything drains, so an invocation that already resolved
+            // one cannot start a container after the drain.
+            List<LambdaFunction> versions = new ArrayList<>(functionStore.listVersions(region, functionName));
+            versions.add(fn);
+            versions.forEach(LambdaFunction::markDeleted);
+            warmPool.deleteFunctions(versions);
             warmPool.deleteProvisionedFunction(fn);
             if (concurrencyLimiter != null) {
                 concurrencyLimiter.reset(arn);
@@ -1624,9 +1631,9 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         return functionStore.getForAccount(arn.accountId(), arn.region(), fn.getFunctionName());
     }
 
-    /** Whether the function {@code fn} belongs to is still in the store, whichever version {@code fn} is. */
+    /** Whether this version and its function still admit invocations. */
     boolean isLive(LambdaFunction fn) {
-        return findLatest(fn).isPresent();
+        return !fn.isDeleted() && findLatest(fn).filter(latest -> !latest.isDeleted()).isPresent();
     }
 
     /**
@@ -2986,6 +2993,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         // delete, persisting a snapshot.codeLocalPath (below) that names a directory about to
         // be removed as unreferenced.
         synchronized (lockForConcurrencyOp(fn.getFunctionArn())) {
+            WarmPool.requireInvocable(fn);
             // Inside the lock UpdateFunctionCode and UpdateFunctionConfiguration now take, so the
             // hash cannot be checked against one version of $LATEST and the snapshot then taken
             // from another. Checking it outside would let an overlapping deploy publish code the
@@ -3735,6 +3743,8 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         }
         LambdaFunction fn = getFunction(region, functionName); // throws 404 if not found
         synchronized (lockForConcurrencyOp(fn.getFunctionArn())) {
+            functionStore.get(region, fn.getFunctionName(), version)
+                    .ifPresent(snapshot -> warmPool.deleteFunctions(List.of(snapshot)));
             warmPool.deleteProvisionedQualifier(fn, version);
             functionStore.deleteVersion(region, fn.getFunctionName(), version);
         }

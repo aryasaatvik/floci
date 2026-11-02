@@ -31,6 +31,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * Manages a pool of warm Lambda containers per function.
@@ -62,12 +63,15 @@ public class WarmPool implements ContainerTeardown, Resettable {
     private final long drainTimeoutNanos;
     private final ConcurrentHashMap<String, PoolState> poolStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ContainerHandle, Lease> activeLeases = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ContainerHandle, LambdaFunction> handleFunctions = new ConcurrentHashMap<>();
     private final Set<ContainerHandle> owned = ConcurrentHashMap.newKeySet();
     private final Set<ContainerHandle> pendingTeardown = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<ContainerHandle, CountDownLatch> stoppingHandles = new ConcurrentHashMap<>();
     /** Each owned on-demand environment's place under the physical cap, until its stop is confirmed. */
     private final ConcurrentHashMap<ContainerHandle, LambdaEnvironmentLimiter.Slot> slots = new ConcurrentHashMap<>();
     private LifecycleState lifecycleState = new LifecycleState();
+    /** Launches in progress per execution environment, guarded by capLock; a deletion waits for them. */
+    private final Map<String, Integer> environmentLaunches = new HashMap<>();
     /**
      * Serialises the return-to-pool step of {@link #release} so the global idle count is
      * checked and grown atomically. Lock order is this lock, then the releasing function's
@@ -251,6 +255,7 @@ public class WarmPool implements ContainerTeardown, Resettable {
         synchronized (capLock) {
             admission = lifecycleState;
             requireCurrentAdmission(admission);
+            requireInvocable(fn);
         }
         boolean ephemeral = config != null && config.services().lambda().ephemeral();
         PoolState poolState = null;
@@ -260,6 +265,7 @@ public class WarmPool implements ContainerTeardown, Resettable {
         if (!ephemeral) {
             synchronized (capLock) {
                 requireCurrentAdmission(admission);
+                requireInvocable(fn);
                 poolState = poolStates.computeIfAbsent(fn.getFunctionName(), ignored -> new PoolState());
                 synchronized (poolState) {
                     leaseEpoch = poolState.epochByEnvironment.computeIfAbsent(environmentKey, ignored -> 0L);
@@ -271,6 +277,7 @@ public class WarmPool implements ContainerTeardown, Resettable {
                 ? () -> {
                     synchronized (capLock) {
                         requireCurrentAdmission(admission);
+                        requireInvocable(fn);
                     }
                     return null;
                 }
@@ -281,11 +288,13 @@ public class WarmPool implements ContainerTeardown, Resettable {
         boolean launching = handle == null;
         if (launching) {
             synchronized (capLock) {
-                if (admission.stopped || admission != lifecycleState) {
+                if (admission.stopped || admission != lifecycleState || fn.isDeleted()) {
                     launchSlot.close();
                 }
                 requireCurrentAdmission(admission);
+                requireInvocable(fn);
                 admission.activeLaunches++;
+                environmentLaunches.merge(environmentKey, 1, Integer::sum);
             }
         }
         try {
@@ -300,12 +309,13 @@ public class WarmPool implements ContainerTeardown, Resettable {
                 }
                 slots.put(handle, launchSlot);
                 owned.add(handle);
+                handleFunctions.put(handle, fn);
             } else {
                 LOG.debugv("Reusing warm container for function: {0}", fn.getFunctionName());
             }
             boolean rejected;
             synchronized (capLock) {
-                rejected = admission.stopped || admission != lifecycleState;
+                rejected = admission.stopped || admission != lifecycleState || fn.isDeleted();
                 if (!rejected && !ephemeral) {
                     activeLeases.put(handle, new Lease(poolState, leaseEpoch, environmentKey));
                 }
@@ -320,9 +330,10 @@ public class WarmPool implements ContainerTeardown, Resettable {
                         ? admission.deadlineNanos : now + drainTimeoutNanos;
                 stopInParallel(List.of(handle), cleanupDeadline);
                 if (owned.contains(handle)) {
-                    LOG.warnv("Lambda acquisition crossed shutdown; container {0} remains owned for cleanup",
+                    LOG.warnv("Lambda acquisition crossed teardown; container {0} remains owned for cleanup",
                             handle.getContainerId());
                 }
+                requireInvocable(fn);
                 throw new AwsException("ResourceConflictException", "Lambda executor is stopping", 409);
             }
             return handle;
@@ -330,9 +341,16 @@ public class WarmPool implements ContainerTeardown, Resettable {
             if (launching) {
                 synchronized (capLock) {
                     admission.activeLaunches--;
+                    environmentLaunches.compute(environmentKey, (ignored, count) -> count == 1 ? null : count - 1);
                     capLock.notifyAll();
                 }
             }
+        }
+    }
+
+    static void requireInvocable(LambdaFunction fn) {
+        if (fn.isDeleted()) {
+            throw new AwsException("ResourceNotFoundException", "Function not found: " + fn.getFunctionArn(), 404);
         }
     }
 
@@ -353,6 +371,7 @@ public class WarmPool implements ContainerTeardown, Resettable {
             ContainerHandle candidate;
             synchronized (capLock) {
                 requireCurrentAdmission(admission);
+                requireInvocable(fn);
                 synchronized (poolState) {
                     ArrayDeque<ContainerHandle> idle = poolState.idleByEnvironment.get(environmentKey);
                     candidate = idle == null ? null : idle.pollFirst();
@@ -578,7 +597,15 @@ public class WarmPool implements ContainerTeardown, Resettable {
     }
 
     ContainerHandle acquireProvisioned(LambdaFunction fn, String qualifier) {
-        return provisioned == null ? null : provisioned.acquire(fn, qualifier);
+        requireInvocable(fn);
+        ContainerHandle handle = provisioned == null ? null : provisioned.acquire(fn, qualifier);
+        if (fn.isDeleted()) {
+            if (handle != null) {
+                provisioned.release(handle, true);
+            }
+            requireInvocable(fn);
+        }
+        return handle;
     }
 
     void deleteProvisionedFunction(LambdaFunction fn) {
@@ -659,6 +686,52 @@ public class WarmPool implements ContainerTeardown, Resettable {
             }
         }
         stopInParallel(handles);
+    }
+
+    /**
+     * Fences invocations already resolved to any of {@code functions}, stops their environments,
+     * busy ones included, and waits for launches that were under way. Versions are matched by ARN,
+     * so a same-named function of another account or region is left alone.
+     */
+    void deleteFunctions(List<LambdaFunction> functions) {
+        functions.forEach(LambdaFunction::markDeleted);
+        Set<String> environments = functions.stream().map(WarmPool::executionEnvironmentKey)
+                .collect(Collectors.toSet());
+        long deadline = System.nanoTime() + drainTimeoutNanos;
+        List<ContainerHandle> handles;
+        synchronized (capLock) {
+            for (LambdaFunction fn : functions) {
+                PoolState poolState = poolStates.get(fn.getFunctionName());
+                if (poolState != null) {
+                    String environmentKey = executionEnvironmentKey(fn);
+                    synchronized (poolState) {
+                        poolState.epochByEnvironment.merge(environmentKey, 1L, Long::sum);
+                        poolState.idleByEnvironment.remove(environmentKey);
+                    }
+                }
+            }
+            handles = handleFunctions.entrySet().stream()
+                    .filter(entry -> environments.contains(executionEnvironmentKey(entry.getValue())))
+                    .map(Map.Entry::getKey)
+                    .toList();
+        }
+        // An admission waiting under the physical cap must see the deletion without waiting for a slot.
+        environmentLimiter.signal();
+        stopInParallel(handles, deadline);
+        synchronized (capLock) {
+            try {
+                long remaining;
+                while (environments.stream().anyMatch(environmentLaunches::containsKey)
+                        && (remaining = deadline - System.nanoTime()) > 0) {
+                    TimeUnit.NANOSECONDS.timedWait(capLock, remaining);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            if (environments.stream().anyMatch(environmentLaunches::containsKey)) {
+                LOG.warnv("Deletion deadline reached with Lambda launches still pending: {0}", environments);
+            }
+        }
     }
 
     private List<ContainerHandle> detachFunction(String functionName) {
@@ -819,6 +892,7 @@ public class WarmPool implements ContainerTeardown, Resettable {
             environmentLimiter.markRetiring(slot);
             lambdaRuntimeLauncher.stop(handle);
             owned.remove(handle);
+            handleFunctions.remove(handle);
             pendingTeardown.remove(handle);
             activeLeases.remove(handle);
             slots.remove(handle);
