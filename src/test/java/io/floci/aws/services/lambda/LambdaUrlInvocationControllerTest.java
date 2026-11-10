@@ -1,5 +1,6 @@
 package io.floci.aws.services.lambda;
 
+import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
@@ -39,10 +40,13 @@ import java.util.function.Function;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -583,5 +587,50 @@ class LambdaUrlInvocationControllerTest {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Test
+    void aUrlDroppedWhileItsAccountWasAdmittedInvokesNothing() {
+        LambdaFunction function = new LambdaFunction();
+        function.setFunctionName("my-function");
+        function.setFunctionArn(FUNCTION_ARN);
+        AwsException gone = new AwsException("ResourceNotFoundException", "No Lambda found for URL ID: url-id", 404);
+        LambdaService lambdaService = mock(LambdaService.class);
+        when(lambdaService.getTargetByUrlId("url-id")).thenReturn(function).thenThrow(gone);
+        LambdaUrlInvocationController controller = newController(lambdaService);
+
+        assertSame(gone, assertThrows(AwsException.class, () -> controller.handleGet("url-id", "",
+                headersWith(null), uriInfoFor("http://localhost/lambda-url/url-id/"))));
+
+        verify(lambdaService, never()).invokeArn(any(), any(byte[].class), any(InvocationType.class));
+    }
+
+    @Test
+    void aUrlRecreatedWhileItsAccountWasAdmittedIsAuthorizedByItsOwnConfig() {
+        LambdaUrlConfig earlierConfig = new LambdaUrlConfig();
+        earlierConfig.setAuthType("NONE");
+        LambdaFunction earlier = new LambdaFunction();
+        earlier.setFunctionName("my-function");
+        earlier.setFunctionArn(FUNCTION_ARN);
+        earlier.setUrlConfig(earlierConfig);
+        LambdaUrlConfig laterConfig = new LambdaUrlConfig();
+        laterConfig.setAuthType("AWS_IAM");
+        LambdaFunction later = new LambdaFunction();
+        later.setFunctionName("my-function");
+        later.setFunctionArn(FUNCTION_ARN);
+        later.setUrlConfig(laterConfig);
+        LambdaService lambdaService = mock(LambdaService.class);
+        when(lambdaService.getTargetByUrlId("url-id")).thenReturn(earlier, later);
+        LambdaUrlAuthorizer authorizer = mock(LambdaUrlAuthorizer.class);
+        RegionResolver regionResolver = mock(RegionResolver.class);
+        LambdaUrlInvocationController controller = new LambdaUrlInvocationController(lambdaService, regionResolver,
+                JacksonConfig.jsonMapper(), new RequestContext(), authorizer, new CurrentVertxRequest());
+
+        Response response = controller.handleGet("url-id", "", headersWith(null),
+                uriInfoFor("http://localhost/lambda-url/url-id/"));
+
+        assertEquals(403, response.getStatus());
+        verify(authorizer).allows(eq(laterConfig), any(), any());
+        verify(lambdaService, never()).invokeArn(any(), any(byte[].class), any(InvocationType.class));
     }
 }

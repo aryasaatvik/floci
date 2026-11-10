@@ -1,6 +1,8 @@
 package io.floci.aws.services.lambda;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AccountResettable;
+import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.ContainerTeardowns;
 import io.floci.aws.core.common.docker.DockerCapacityExceededException;
@@ -47,7 +49,7 @@ import java.util.stream.Collectors;
  */
 @ApplicationScoped
 @Startup
-public class WarmPool implements ContainerTeardown, Resettable {
+public class WarmPool implements ContainerTeardown, Resettable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(WarmPool.class);
 
@@ -837,6 +839,20 @@ public class WarmPool implements ContainerTeardown, Resettable {
                 for (ContainerHandle handle : toEvict) {
                     stopQuietly(handle);
                 }
+            }
+        }
+    }
+
+    /** Containers outlive an account's records, so its environments are drained by its own deletes first. */
+    @Override
+    public void checkAccountReset(String accountId) {
+        synchronized (capLock) {
+            boolean running = handleFunctions.values().stream().anyMatch(fn -> accountId.equals(
+                    AwsArnUtils.accountOrDefault(fn.getFunctionArn(), fn.getAccountId())));
+            boolean launching = environmentLaunches.keySet().stream().anyMatch(environment -> accountId.equals(
+                    AwsArnUtils.accountOrDefault(environment, null)));
+            if (running || launching) {
+                throw new AwsException("ConflictException", "Drain Lambda environments before resetting account " + accountId, 409);
             }
         }
     }

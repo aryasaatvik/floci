@@ -102,7 +102,7 @@ class EmulatorInfoControllerIntegrationTest {
 
         assertEquals(List.of("manifest_version", "console_contract", "cloud", "emulator", "version", "edition",
                 "original_edition", "dynamodb_backend", "endpoint", "health_url", "tls", "services", "defaults",
-                "ui"), fields);
+                "capabilities", "ui"), fields);
     }
 
     @ParameterizedTest

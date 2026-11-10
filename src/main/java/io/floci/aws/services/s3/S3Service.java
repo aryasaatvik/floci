@@ -3,6 +3,7 @@ package io.floci.aws.services.s3;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AccessPointRequests;
 import io.floci.aws.core.common.AccountPurgeable;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AccountResolver;
 import io.floci.aws.core.common.AwsArnShapes;
 import io.floci.aws.core.common.AwsArnUtils;
@@ -158,7 +159,7 @@ import java.util.stream.Stream;
 import static io.floci.aws.core.common.auth.SigV4RequestValidator.LEGACY_ACCESS_KEY_ID;
 
 @ApplicationScoped
-public class S3Service implements Resettable, ResourceProvider, AccountPurgeable {
+public class S3Service implements Resettable, ResourceProvider, AccountPurgeable, AccountResettable {
     private static final int MAX_LIST_BUCKETS = 10000;
 
     private String ownerId() {
@@ -718,6 +719,24 @@ public class S3Service implements Resettable, ResourceProvider, AccountPurgeable
     }
 
     /** Removes the bytes of the account's objects and annotations, and the multipart uploads to its buckets. */
+    @Override
+    public void resetAccount(String accountId) {
+        // Payloads written before the account-scoped layout sit under the bucket's name alone, so they go
+        // only when no other account has a bucket of that name.
+        if (!inMemory && bucketStore instanceof AccountAwareStorageBackend<Bucket> aware) {
+            List<AccountAwareStorageBackend.AccountEntry<Bucket>> buckets = aware.scanAllAccountEntries(key -> true);
+            for (AccountAwareStorageBackend.AccountEntry<Bucket> entry : buckets) {
+                String name = entry.value().getName();
+                if (accountId.equals(entry.accountId()) && buckets.stream().noneMatch(other ->
+                        !accountId.equals(other.accountId()) && name.equals(other.value().getName()))) {
+                    deleteForPurge(bucketDirectory(dataRoot, name));
+                    deleteForPurge(bucketDirectory(dataRoot.resolve(VERSION_STORAGE_ROOT), name));
+                }
+            }
+        }
+        purgeAccount(accountId);
+    }
+
     @Override
     public void purgeAccount(String accountId) {
         for (MultipartUpload upload : multipartUploads.values()) {

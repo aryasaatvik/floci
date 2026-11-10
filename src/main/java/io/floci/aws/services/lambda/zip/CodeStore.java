@@ -1,18 +1,26 @@
 package io.floci.aws.services.lambda.zip;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AccountResettable;
+import io.floci.aws.core.common.AwsArnUtils;
+import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.FileTrees;
+import io.floci.aws.services.lambda.LambdaFunctionStore;
+import io.floci.aws.services.lambda.model.LambdaFunction;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.stream.Stream;
 
 /**
@@ -24,7 +32,7 @@ import java.util.stream.Stream;
  * function is named like a region.
  */
 @ApplicationScoped
-public class CodeStore {
+public class CodeStore implements AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(CodeStore.class);
 
@@ -38,14 +46,83 @@ public class CodeStore {
     private static final String REGIONS_DIR = "@regions";
 
     private final Path baseDir;
+    /** Which functions own the directories outside the account-scoped layout; null outside the application. */
+    private final LambdaFunctionStore functions;
 
     @Inject
-    public CodeStore(EmulatorConfig config) {
+    public CodeStore(EmulatorConfig config, LambdaFunctionStore functions) {
         this.baseDir = Path.of(config.services().lambda().codePath());
+        this.functions = functions;
+    }
+
+    public CodeStore(EmulatorConfig config) {
+        this(Path.of(config.services().lambda().codePath()));
     }
 
     public CodeStore(Path baseDir) {
         this.baseDir = baseDir;
+        this.functions = null;
+    }
+
+    /**
+     * Refuses when a directory the account's reset would delete also holds another account's code, which the
+     * pre-account-scoped layout allows.
+     */
+    @Override
+    public void checkAccountReset(String accountId) {
+        List<LambdaFunction> all = functions == null ? List.of() : functions.listAll();
+        List<Path> candidates = new ArrayList<>();
+        candidates.add(baseDir.resolve(accountId).toAbsolutePath().normalize());
+        all.stream().filter(function -> accountId.equals(owner(function)))
+                .forEach(function -> candidates.add(
+                        getLegacyCodePath(function.getFunctionName()).toAbsolutePath().normalize()));
+        for (LambdaFunction function : all) {
+            if (accountId.equals(owner(function))) {
+                continue;
+            }
+            Path foreignRoot = baseDir.resolve(owner(function)).toAbsolutePath().normalize();
+            boolean overlaps = Files.exists(foreignRoot) && candidates.stream().anyMatch(foreignRoot::startsWith);
+            if (!overlaps && function.getCodeLocalPath() != null) {
+                Path foreignCode = Path.of(function.getCodeLocalPath()).toAbsolutePath().normalize();
+                overlaps = candidates.stream().anyMatch(foreignCode::startsWith);
+            }
+            if (overlaps) {
+                throw new AwsException("ConflictException", "Lambda code paths overlap account " + accountId
+                        + "; migrate the foreign legacy code before resetting", 409);
+            }
+        }
+    }
+
+    /** Removes the account's code, every version and the legacy directories only it uses. */
+    @Override
+    public void resetAccount(String accountId) {
+        checkAccountReset(accountId);
+        List<LambdaFunction> all = functions == null ? List.of() : functions.listAll();
+        for (LambdaFunction function : all) {
+            if (!accountId.equals(owner(function))) {
+                continue;
+            }
+            Path legacy = getLegacyCodePath(function.getFunctionName());
+            boolean shared = all.stream().anyMatch(other -> !accountId.equals(owner(other))
+                    && legacy.toString().equals(other.getCodeLocalPath()));
+            if (!shared && !Files.isDirectory(legacy.resolve(REGIONS_DIR))) {
+                deleteAccountDirectory(legacy);
+            }
+        }
+        deleteAccountDirectory(baseDir.resolve(accountId));
+    }
+
+    private static String owner(LambdaFunction function) {
+        return function.getAccountId() != null && !function.getAccountId().isBlank() ? function.getAccountId()
+                : AwsArnUtils.accountOrDefault(function.getFunctionArn(), "");
+    }
+
+    private static void deleteAccountDirectory(Path directory) {
+        try {
+            FileTrees.delete(directory);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to remove Lambda code under " + directory, e);
+        }
     }
 
     public Path getCodePath(String accountId, String region, String functionName) {

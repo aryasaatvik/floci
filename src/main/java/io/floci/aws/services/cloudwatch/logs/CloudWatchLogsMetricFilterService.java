@@ -1,6 +1,7 @@
 package io.floci.aws.services.cloudwatch.logs;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
@@ -27,6 +28,7 @@ import org.jboss.logging.Logger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -60,7 +62,7 @@ import static io.floci.aws.services.cloudwatch.logs.MetricFilterRules.withSystem
  * this one about ingestion and deleted groups through CDI events.
  */
 @ApplicationScoped
-public class CloudWatchLogsMetricFilterService implements Resettable {
+public class CloudWatchLogsMetricFilterService implements Resettable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(CloudWatchLogsMetricFilterService.class);
 
@@ -89,6 +91,8 @@ public class CloudWatchLogsMetricFilterService implements Resettable {
     private int queuedSamples;
     /** Bumped by every reset or clear, so a batch taken before one is never written after it. */
     private int resetGeneration;
+    /** As {@link #resetGeneration}, for the reset of one account. */
+    private final Map<String, Integer> accountGenerations = new HashMap<>();
     private final AtomicBoolean drainScheduled = new AtomicBoolean();
     /** Failed samples retried by the worker. Process-local best effort, bounded by samples. No durable outbox. */
     private static final int MAX_PENDING_SAMPLES = 10_000;
@@ -636,6 +640,7 @@ public class CloudWatchLogsMetricFilterService implements Resettable {
         while (true) {
             Batch batch;
             int generation;
+            int accountGeneration;
             synchronized (store) {
                 if (paused) {
                     return;
@@ -646,14 +651,19 @@ public class CloudWatchLogsMetricFilterService implements Resettable {
                 }
                 queuedSamples -= batch.publications().size();
                 generation = resetGeneration;
+                accountGeneration = accountGeneration(batch);
             }
-            write(batch, generation);
+            write(batch, generation, accountGeneration);
         }
     }
 
     /** Under the monitor, for a batch the queue cannot hold. */
     private void write(Batch batch) {
-        write(batch, resetGeneration);
+        write(batch, resetGeneration, accountGeneration(batch));
+    }
+
+    private int accountGeneration(Batch batch) {
+        return accountGenerations.getOrDefault(batch.owner().account(), 0);
     }
 
     /**
@@ -661,13 +671,13 @@ public class CloudWatchLogsMetricFilterService implements Resettable {
      * write. A reset seen mid-batch, paused or already completed, discards the rest: the samples
      * belong to the state that was wiped.
      */
-    private void write(Batch batch, int generation) {
+    private void write(Batch batch, int generation, int accountGeneration) {
         int failed = 0;
         int dropped = 0;
         RuntimeException firstFailure = null;
         for (Publication publication : batch.publications()) {
             synchronized (store) {
-                if (paused || generation != resetGeneration) {
+                if (paused || generation != resetGeneration || accountGeneration != accountGeneration(batch)) {
                     return;
                 }
                 try {
@@ -839,6 +849,17 @@ public class CloudWatchLogsMetricFilterService implements Resettable {
     public void afterReset() {
         synchronized (store) {
             paused = false;
+        }
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        synchronized (store) {
+            accountGenerations.merge(accountId, 1, Integer::sum);
+            queued.removeIf(batch -> accountId.equals(batch.owner().account()));
+            queuedSamples = queued.stream().mapToInt(batch -> batch.publications().size()).sum();
+            pending.values().removeIf(publication -> accountId.equals(publication.owner().account()));
+            reportedOutages.removeIf(owner -> accountId.equals(owner.account()));
         }
     }
 

@@ -1,5 +1,7 @@
 package io.floci.aws.services.lambda.durable;
 
+import io.floci.aws.core.common.AccountActivity;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JsonNodes;
@@ -62,7 +64,12 @@ import java.util.regex.Matcher;
  * per-execution lock is released. Lambda is never invoked while a lock is held.
  */
 @ApplicationScoped
-public class DurableExecutionService implements Resettable {
+public class DurableExecutionService implements Resettable, AccountResettable {
+
+    /** Refuses new executions, and skips timers, of an account while it is being reclaimed. */
+    @Inject
+    AccountActivity accountActivity = new AccountActivity();
+
 
     private static final Logger LOG = Logger.getLogger(DurableExecutionService.class);
 
@@ -152,6 +159,12 @@ public class DurableExecutionService implements Resettable {
     }
 
     public DurableExecution start(StartRequest request) {
+        try (AccountActivity.Permit ignored = accountActivity.beginWork(request.accountId())) {
+            return startWhileAdmitted(request);
+        }
+    }
+
+    private DurableExecution startWhileAdmitted(StartRequest request) {
         ResolvedDurableTarget target = invoker.resolve(request.accountId(), request.region(),
                 request.functionName(), request.qualifier());
         if (!target.durable()) {
@@ -474,42 +487,50 @@ public class DurableExecutionService implements Resettable {
     public void sweep() {
         long now = clock.millis();
         for (AccountEntry<DurableExecution> entry : store.scanAllAccountEntries(key -> true)) {
-            List<Runnable> effects = new ArrayList<>();
-            synchronized (lockFor(entry.accountId(), entry.key())) {
-                DurableExecution execution = store.getForAccount(entry.accountId(), entry.key()).orElse(null);
-                if (execution == null) {
-                    continue;
-                }
-                if (execution.isClosed()) {
-                    if (execution.getRetentionDeadline() != null && execution.getRetentionDeadline() <= now) {
-                        store.deleteForAccount(entry.accountId(), entry.key());
-                    }
-                    continue;
-                }
-                boolean changed = false;
-                if (execution.getExecutionDeadline() != null && execution.getExecutionDeadline() <= now) {
-                    DurableErrorObject error = DurableErrorObject.of("Execution timed out after "
-                            + execution.getExecutionTimeoutSeconds() + " seconds.", null);
-                    close(execution, DurableExecutionStatus.TIMED_OUT, null, error, now, effects);
-                    changed = true;
-                } else {
-                    if (DurableCheckpointApplier.fireDueTimers(execution, now)) {
-                        trigger(execution, effects);
-                        changed = true;
-                    }
-                    if (execution.getCurrentInvocationId() == null && execution.getNextInvocationAttemptAt() != null
-                            && execution.getNextInvocationAttemptAt() <= now) {
-                        execution.setNextInvocationAttemptAt(null);
-                        trigger(execution, effects);
-                        changed = true;
-                    }
-                }
-                if (changed) {
-                    save(execution);
+            try (AccountActivity.Permit permit = accountActivity.tryWork(entry.accountId())) {
+                if (permit != null) {
+                    sweepExecution(entry, now);
                 }
             }
-            runEffects(effects);
         }
+    }
+
+    private void sweepExecution(AccountEntry<DurableExecution> entry, long now) {
+        List<Runnable> effects = new ArrayList<>();
+        synchronized (lockFor(entry.accountId(), entry.key())) {
+            DurableExecution execution = store.getForAccount(entry.accountId(), entry.key()).orElse(null);
+            if (execution == null) {
+                return;
+            }
+            if (execution.isClosed()) {
+                if (execution.getRetentionDeadline() != null && execution.getRetentionDeadline() <= now) {
+                    store.deleteForAccount(entry.accountId(), entry.key());
+                }
+                return;
+            }
+            boolean changed = false;
+            if (execution.getExecutionDeadline() != null && execution.getExecutionDeadline() <= now) {
+                DurableErrorObject error = DurableErrorObject.of("Execution timed out after "
+                        + execution.getExecutionTimeoutSeconds() + " seconds.", null);
+                close(execution, DurableExecutionStatus.TIMED_OUT, null, error, now, effects);
+                changed = true;
+            } else {
+                if (DurableCheckpointApplier.fireDueTimers(execution, now)) {
+                    trigger(execution, effects);
+                    changed = true;
+                }
+                if (execution.getCurrentInvocationId() == null && execution.getNextInvocationAttemptAt() != null
+                        && execution.getNextInvocationAttemptAt() <= now) {
+                    execution.setNextInvocationAttemptAt(null);
+                    trigger(execution, effects);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                save(execution);
+            }
+        }
+        runEffects(effects);
     }
 
     /**
@@ -555,6 +576,34 @@ public class DurableExecutionService implements Resettable {
     @Override
     public void beforeReset() {
         generation.incrementAndGet();
+    }
+
+    @Override
+    public void checkAccountReset(String accountId) {
+        for (AccountEntry<DurableExecution> entry : store.scanAllAccountEntries(key -> true)) {
+            if (accountId.equals(entry.accountId())) {
+                synchronized (lockFor(accountId, entry.key())) {
+                    if (entry.value().getCurrentInvocationId() != null) {
+                        throw new AwsException("ConflictException", "Wait for durable invocations before resetting account " + accountId, 409);
+                    }
+                }
+            }
+        }
+    }
+
+    /** Releases whoever waits on the account's executions; the records go with the account's stores. */
+    @Override
+    public void resetAccount(String accountId) {
+        completions.forEach((key, waiter) -> {
+            if (key.startsWith(accountId + "/") && completions.remove(key, waiter)) {
+                waiter.completeExceptionally(new AwsException("ResourceNotFoundException", NOT_FOUND, 404));
+            }
+        });
+        logCaptures.forEach((arn, logs) -> {
+            if (accountId.equals(AwsArnUtils.accountOrDefault(arn, null)) && logCaptures.remove(arn, logs)) {
+                logs.cancel();
+            }
+        });
     }
 
     @Override

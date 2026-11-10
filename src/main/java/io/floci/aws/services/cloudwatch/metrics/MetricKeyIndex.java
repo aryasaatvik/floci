@@ -67,6 +67,10 @@ final class MetricKeyIndex {
         }
     }
 
+    void removeAccount(String account) {
+        endingsBySeriesByAccount.remove(account);
+    }
+
     /** Removes the keys of every series, in every account, stamped before {@code cutoffSeconds}. */
     void removeBefore(long cutoffSeconds) {
         String cutoff = timestampSegment(cutoffSeconds);

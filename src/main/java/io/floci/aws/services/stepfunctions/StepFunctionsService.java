@@ -1,5 +1,7 @@
 package io.floci.aws.services.stepfunctions;
 
+import io.floci.aws.core.common.AccountActivity;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnShapes;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -70,11 +72,17 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 @ApplicationScoped
-public class StepFunctionsService implements Resettable, ResourceProvider, StoredResourceArns {
+public class StepFunctionsService implements Resettable, AccountResettable, ResourceProvider, StoredResourceArns {
+
+    /** Refuses executions of an account while it is being reclaimed. */
+    @Inject
+    AccountActivity accountActivity = new AccountActivity();
+
     private static final int LIST_EXECUTIONS_MAX_TOKEN_LENGTH = 3096;
 
     private static final Logger LOG = Logger.getLogger(StepFunctionsService.class);
@@ -245,6 +253,40 @@ public class StepFunctionsService implements Resettable, ResourceProvider, Store
         this.clock = clock;
     }
 
+    @Override
+    public void checkAccountReset(String accountId) {
+        if (executionStore.scanAllAccountEntries(key -> true).stream().anyMatch(entry ->
+                accountId.equals(entry.accountId()) && "RUNNING".equals(entry.value().getStatus()))) {
+            throw new AwsException("ConflictException", "Stop Step Functions executions before resetting account " + accountId, 409);
+        }
+    }
+
+    /** Drops what the account's executions left in memory; the records go with its stores. */
+    @Override
+    public void resetAccount(String accountId) {
+        Predicate<String> ofAccount = arn -> accountId.equals(AwsArnUtils.accountOrDefault(arn, null));
+        historyCache.keySet().removeIf(ofAccount);
+        synchronized (this) {
+            activityQueues.keySet().removeIf(ofAccount);
+            queuedActivityTasks.keySet().removeIf(token -> {
+                PendingTask task = pendingTaskTokens.get(token);
+                return task != null && accountId.equals(task.accountId());
+            });
+            pendingTokensByExecution.keySet().removeIf(ofAccount);
+            pendingTaskTokens.entrySet().removeIf(entry -> {
+                if (!accountId.equals(entry.getValue().accountId())) {
+                    return false;
+                }
+                taskHeartbeatNanos.remove(entry.getKey());
+                entry.getValue().future().completeExceptionally(
+                        new AslExecutor.FailStateException("States.TaskFailed", "Step Functions account reset"));
+                return true;
+            });
+            closedTaskTokens.values().removeIf(task -> accountId.equals(task.accountId()));
+        }
+    }
+
+    @Override
     public void clear() {
         if (aslExecutor != null) {
             aslExecutor.clearNestedExecutionWaits();
@@ -938,6 +980,13 @@ public class StepFunctionsService implements Resettable, ResourceProvider, Store
     // ──────────────────────────── Executions ────────────────────────────
 
     public Execution startExecution(String stateMachineArn, String name, String input, String region) {
+        try (AccountActivity.Permit ignored = accountActivity.beginWork(
+                AwsArnUtils.accountOrDefault(stateMachineArn, executionStore.accountId()))) {
+            return startAdmittedExecution(stateMachineArn, name, input, region);
+        }
+    }
+
+    private Execution startAdmittedExecution(String stateMachineArn, String name, String input, String region) {
         checkStartRequest("StartExecution", stateMachineArn, name);
         TestCaseSelection selection = splitTestCaseSuffix(stateMachineArn);
         boolean invalidName = hasInvalidExecutionNameCharacter(name) || hasNonXmlCharacter(name);
@@ -1063,6 +1112,14 @@ public class StepFunctionsService implements Resettable, ResourceProvider, Store
      */
     Execution startSyncExecution(String stateMachineArn, String name, String input, String region,
                                  Consumer<EncryptionKey> keyCheck) {
+        try (AccountActivity.Permit ignored = accountActivity.beginWork(
+                AwsArnUtils.accountOrDefault(stateMachineArn, executionStore.accountId()))) {
+            return startAdmittedSyncExecution(stateMachineArn, name, input, region, keyCheck);
+        }
+    }
+
+    private Execution startAdmittedSyncExecution(String stateMachineArn, String name, String input, String region,
+                                                 Consumer<EncryptionKey> keyCheck) {
         checkStartRequest("StartSyncExecution", stateMachineArn, name);
         TestCaseSelection selection = splitTestCaseSuffix(stateMachineArn);
         if (selection.testCaseName() != null) {

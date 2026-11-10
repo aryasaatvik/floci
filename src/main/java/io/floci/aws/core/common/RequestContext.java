@@ -2,6 +2,7 @@ package io.floci.aws.core.common;
 
 import jakarta.enterprise.context.RequestScoped;
 
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -32,13 +33,30 @@ public class RequestContext {
     private RequestMfaClaim mfaClaim;
     private AuthorizedValues authorizedValues;
     private boolean apiRequest;
+    /** Admits each account the request acts in while {@link AccountActivityFilter} fences it; null otherwise. */
+    private Consumer<String> accountAdmission;
 
     public String getAccountId() {
         return accountId;
     }
 
     public void setAccountId(String accountId) {
+        admit(accountId);
         this.accountId = accountId;
+    }
+
+    /** Hands {@code admission} the account the request already acts in and every one it switches to. */
+    void admitAccountsWith(Consumer<String> admission) {
+        if (accountId != null) {
+            admission.accept(accountId);
+        }
+        this.accountAdmission = admission;
+    }
+
+    private void admit(String accountId) {
+        if (accountId != null && accountAdmission != null) {
+            accountAdmission.accept(accountId);
+        }
     }
 
     /**
@@ -47,7 +65,7 @@ public class RequestContext {
      */
     public <T> T asAccount(String accountId, Supplier<T> work) {
         String own = this.accountId;
-        this.accountId = accountId;
+        setAccountId(accountId);
         try {
             return work.get();
         } finally {

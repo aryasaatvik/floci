@@ -1,6 +1,8 @@
 package io.floci.aws.services.lambda;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AccountActivity;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.ContainerTeardowns;
@@ -49,7 +51,10 @@ import static io.floci.aws.core.storage.AccountAwareStorageBackend.putInAccount;
  * Persisted requests never imply readiness: every new process must finish real initialization.
  */
 @ApplicationScoped
-public class ProvisionedConcurrencyPool implements Resettable {
+public class ProvisionedConcurrencyPool implements Resettable, AccountResettable {
+    @Inject
+    AccountActivity accountActivity = new AccountActivity();
+
     private static final Logger LOG = Logger.getLogger(ProvisionedConcurrencyPool.class);
     private static final DateTimeFormatter LAST_MODIFIED =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssZ").withZone(ZoneOffset.UTC);
@@ -442,6 +447,10 @@ public class ProvisionedConcurrencyPool implements Resettable {
                 return;
             }
             for (Allocation previous : new ArrayList<>(allocations.values())) {
+                // A reclaim is admitted before it reads this pool under the same lock.
+                if (accountActivity.isReclaiming(previous.configuration.account())) {
+                    continue;
+                }
                 Allocation allocation;
                 try {
                     allocation = refreshAlias(previous, retired);
@@ -864,6 +873,24 @@ public class ProvisionedConcurrencyPool implements Resettable {
         AwsArnUtils.Arn arn = AwsArnUtils.parse(fn.getFunctionArn());
         return new AwsArnUtils.Arn(arn.partition(), "lambda", arn.region(), arn.accountId(),
                 "function:" + fn.getFunctionName()).toString();
+    }
+
+    @Override
+    public void checkAccountReset(String accountId) {
+        synchronized (lock) {
+            if (owned.values().stream().anyMatch(configuration -> accountId.equals(configuration.account()))
+                    || launchingAllocations.stream()
+                            .anyMatch(allocation -> accountId.equals(allocation.configuration.account()))) {
+                throw new AwsException("ConflictException", "Drain provisioned Lambda environments before resetting account " + accountId, 409);
+            }
+        }
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        synchronized (lock) {
+            allocations.values().removeIf(allocation -> accountId.equals(allocation.configuration.account()));
+        }
     }
 
     @Override

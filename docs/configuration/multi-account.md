@@ -221,6 +221,36 @@ the bucket owner's namespace. Unscoped data belongs to the configured default
 account, so another account's same-named bucket cannot claim it. This applies
 with either setting of the global bucket namespace; existing scoped data wins.
 
+## Resetting One Account
+
+`POST /_floci/state/accounts/{accountId}/reset` removes one account's state and leaves every other account
+untouched: its stored resources in every region, including stores that have not been opened yet, metrics, logs,
+S3 payloads and multipart uploads, Lambda code and durable executions. `/_localstack/state/accounts/{accountId}/reset`
+does the same.
+
+The account ID is twelve ASCII digits; anything else answers 400. Success answers
+`{"status":"OK","accountId":"111111111111"}`, and repeating the call is safe. The account is cleared, not closed:
+it takes new resources straight away.
+
+The reset answers 409 and deletes nothing while the account has work in flight: a Lambda environment serving or
+starting, a running durable invocation, a running Step Functions execution or an active SQS message move task.
+
+Two further calls serve a tool that retires an account it no longer uses:
+
+| Endpoint | Answers |
+|---|---|
+| `GET /_floci/state/accounts/{accountId}/reclaim` | 200 `{"accountId","eligible","blocker","s3Bytes","lambdaCodeBytes"}`; `blocker` is `null` or `account-busy` |
+| `POST /_floci/state/accounts/{accountId}/reclaim` | Clears the account as the reset does |
+
+The `POST` must carry `X-Floci-Confirm-Account: {accountId}`, or it answers 400. It answers 409
+`{"error":"account-busy"}` while the account has work in flight or owns a container, and 503 when Docker cannot
+say whether it does. A reclaim holds the account while it clears it, and the account's AWS requests answer 409
+until it finishes.
+
+`GET /_floci/info` reports `capabilities.accountStateReset` and `capabilities.accountStateReclaim`, so a client
+can tell whether the endpoints exist. Never fall back to the global [state reset](endpoints.md#state-reset) when
+they do not.
+
 ## Configuration Reference
 
 | Variable | Default | Description |

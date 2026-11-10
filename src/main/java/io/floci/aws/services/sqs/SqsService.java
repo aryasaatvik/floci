@@ -3,6 +3,7 @@ package io.floci.aws.services.sqs;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.EmulatorConfig.SqsServiceConfig.EndpointStrategy;
 import io.floci.aws.core.common.AccountPurgeable;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsEndpoints;
 import io.floci.aws.core.common.AwsException;
@@ -71,7 +72,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @ApplicationScoped
-public class SqsService implements Resettable, ResourceProvider, AccountPurgeable {
+public class SqsService implements Resettable, ResourceProvider, AccountPurgeable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(SqsService.class);
     private static final int DEDUP_WINDOW_SECONDS = 300; // 5 minutes
@@ -499,6 +500,19 @@ public class SqsService implements Resettable, ResourceProvider, AccountPurgeabl
     }
 
     /** Drops the messages and deduplication state of the account's queues, and stops the move tasks out of them. */
+    @Override
+    public void checkAccountReset(String accountId) {
+        if (moveTasksByHandle.values().stream().anyMatch(task -> MoveTaskStore.isActive(task.status())
+                && accountId.equals(AwsArnUtils.accountOrDefault(task.sourceArn(), null)))) {
+            throw new AwsException("ConflictException", "Wait for SQS move tasks before resetting account " + accountId, 409);
+        }
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        purgeAccount(accountId);
+    }
+
     @Override
     public void purgeAccount(String accountId) {
         for (MoveTask task : moveTasksByHandle.values()) {

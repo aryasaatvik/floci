@@ -137,7 +137,6 @@ public class LambdaUrlInvocationController {
         String functionArn;
         String region;
         String accountId;
-        LambdaUrlConfig urlConfig;
 
         if (target instanceof LambdaAlias alias) {
             functionName = alias.getFunctionName();
@@ -145,20 +144,30 @@ public class LambdaUrlInvocationController {
             AwsArnUtils.Arn arn = AwsArnUtils.parse(functionArn);
             region = arn.region();
             accountId = arn.accountId();
-            urlConfig = alias.getUrlConfig();
         } else if (target instanceof LambdaFunction fn) {
             functionName = fn.getFunctionName();
             functionArn = fn.getFunctionArn();
             AwsArnUtils.Arn arn = AwsArnUtils.parse(functionArn);
             region = arn.region();
             accountId = fn.getAccountId() != null ? fn.getAccountId() : arn.accountId();
-            urlConfig = fn.getUrlConfig();
         } else {
             return Response.status(404).entity(jsonMessage("Function URL not found")).type(MediaType.APPLICATION_JSON).build();
         }
 
         requestContext.setAccountId(accountId);
         requestContext.applyRegion(region, regionResolver);
+        // The first lookup only discovers the account. Look again now the request is admitted to it: a URL that
+        // a reset or reclaim dropped in between throws here, and one recreated under the same id (the id is
+        // derived from the function's name) is authorized by its own config.
+        Object admitted = lambdaService.getTargetByUrlId(urlId);
+        LambdaUrlConfig urlConfig;
+        if (admitted instanceof LambdaAlias alias) {
+            urlConfig = alias.getUrlConfig();
+        } else if (admitted instanceof LambdaFunction fn) {
+            urlConfig = fn.getUrlConfig();
+        } else {
+            return Response.status(404).entity(jsonMessage("Function URL not found")).type(MediaType.APPLICATION_JSON).build();
+        }
 
         LambdaUrlConfig.Cors cors = urlConfig != null ? urlConfig.getCors() : null;
         if (cors != null && "OPTIONS".equals(method)

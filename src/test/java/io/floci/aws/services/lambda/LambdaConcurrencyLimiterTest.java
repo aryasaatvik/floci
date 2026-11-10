@@ -1,5 +1,6 @@
 package io.floci.aws.services.lambda;
 
+import io.floci.aws.core.common.AccountActivity;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.lambda.model.LambdaFunction;
 import org.junit.jupiter.api.Test;
@@ -258,4 +259,31 @@ class LambdaConcurrencyLimiterTest {
             assertEquals(1, small.unreservedInflightCount(REGION));
         }
     }
+    @Test
+    void anAccountResetWaitsForItsInvocationsAndDropsOnlyItsReservations() {
+        String account = "arn:aws:lambda:us-east-1:111111111111:function:fn";
+        LambdaConcurrencyLimiter limiter = new LambdaConcurrencyLimiter(10, 0);
+        limiter.setReserved(account, 2);
+        limiter.setReserved(ARN, 3);
+        LambdaConcurrencyLimiter.Permit running = limiter.acquire(fn(account, 2));
+
+        assertEquals(409, assertThrows(AwsException.class,
+                () -> limiter.checkAccountReset("111111111111")).getHttpStatus());
+        limiter.checkAccountReset("000000000000");
+        running.close();
+        limiter.checkAccountReset("111111111111");
+        limiter.resetAccount("111111111111");
+
+        assertEquals(3, limiter.totalReserved(REGION));
+    }
+
+    @Test
+    void anAccountBeingReclaimedAdmitsNoInvocation() {
+        LambdaConcurrencyLimiter limiter = new LambdaConcurrencyLimiter(10, 0);
+        try (AccountActivity.Permit reclaim = limiter.accountActivity.tryReclaim("000000000000")) {
+            assertEquals(409, assertThrows(AwsException.class, () -> limiter.acquire(fn(null))).getHttpStatus());
+        }
+        limiter.acquire(fn(null)).close();
+    }
+
 }

@@ -1,5 +1,6 @@
 package io.floci.aws.services.lambda;
 
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
@@ -15,7 +16,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 @ApplicationScoped
-public class LambdaAliasStore {
+public class LambdaAliasStore implements AccountResettable {
 
     private final StorageBackend<String, LambdaAlias> backend;
     private final ConcurrentHashMap<String, LambdaAlias> urlIdIndex = new ConcurrentHashMap<>();
@@ -37,6 +38,12 @@ public class LambdaAliasStore {
                 ? aware.scanAllAccounts()
                 : backend.scan(k -> true);
         all.forEach(this::indexAlias);
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        urlIdIndex.values().removeIf(alias -> accountId.equals(
+                AwsArnUtils.accountOrDefault(alias.getAliasArn(), "")));
     }
 
     private void indexAlias(LambdaAlias alias) {

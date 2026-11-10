@@ -14,6 +14,7 @@ import io.floci.aws.services.lambda.model.PendingInvocation;
 import io.floci.aws.services.lambda.runtime.RuntimeApiServer;
 import io.floci.aws.testing.ManualClock;
 import io.floci.aws.testing.MutableClock;
+import io.floci.core.storage.InMemoryStorage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -44,6 +45,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -1124,5 +1126,46 @@ class LambdaExecutorServiceTest {
             return null;
         }).when(router).route(any(), any(), any(), anyInt(), anyInt(), any());
         return routed;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"$LATEST", "7"})
+    void aFunctionResolvedBeforeItsAccountWasResetStartsNothing(String version) {
+        String account = "000000000000";
+        InMemoryStorage<String, LambdaFunction> backend = new InMemoryStorage<>();
+        LambdaFunctionStore store = new LambdaFunctionStore(backend);
+        fn.setVersion(version);
+        store.save("us-east-1", fn);
+        LambdaExecutorService scoped = registerExecutor(new LambdaExecutorService(
+                warmPool, JacksonConfig.jsonMapper(), new LambdaConcurrencyLimiter()));
+
+        // The caller keeps the resolved function while the account is cleared and used again.
+        store.resetAccount(account);
+        backend.clear();
+        scoped.resetAccount(account);
+        LambdaFunction replacement = new LambdaFunction();
+        replacement.setFunctionName(fn.getFunctionName());
+        replacement.setFunctionArn(fn.getFunctionArn());
+        replacement.setVersion(version);
+        store.save("us-east-1", replacement);
+
+        for (InvocationType type : InvocationType.values()) {
+            AwsException gone = assertThrows(AwsException.class,
+                    () -> scoped.invoke(fn, "{}".getBytes(), type));
+            assertEquals(404, gone.getHttpStatus());
+        }
+        verify(warmPool, never()).acquire(any());
+        verify(warmPool, never()).acquireProvisioned(any(), any());
+        assertFalse(replacement.isDeleted(), "a function created after the reset is not fenced");
+    }
+
+    @Test
+    void resettingOneAccountFencesNoOtherAccountsFunction() {
+        LambdaFunctionStore store = new LambdaFunctionStore(new InMemoryStorage<String, LambdaFunction>());
+        store.save("us-east-1", fn);
+
+        store.resetAccount("111111111111");
+
+        assertFalse(fn.isDeleted());
     }
 }

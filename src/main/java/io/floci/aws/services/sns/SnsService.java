@@ -4,6 +4,7 @@ import io.floci.aws.config.ContainerCaBundle;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.NetworkExposureGuard;
 import io.floci.aws.core.common.AccountPurgeable;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegions;
@@ -102,7 +103,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @ApplicationScoped
-public class SnsService implements Resettable, ResourceProvider, AccountPurgeable {
+public class SnsService implements Resettable, ResourceProvider, AccountPurgeable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(SnsService.class);
     private static final Duration FIFO_DEDUP_WINDOW = Duration.ofMinutes(5);
@@ -456,12 +457,21 @@ public class SnsService implements Resettable, ResourceProvider, AccountPurgeabl
      * its deliveries still in flight would schedule included.
      */
     @Override
+    public void resetAccount(String accountId) {
+        dropRuntimeState(accountId);
+    }
+
+    @Override
     public void purgeAccount(String accountId) {
+        dropRuntimeState(accountId);
+        purgedAccounts.add(accountId);
+    }
+
+    private void dropRuntimeState(String accountId) {
         pushCapture.removeIf(push -> accountId.equals(AwsArnUtils.accountOrDefault(push.endpointArn(), null)));
         // A key is a topic ARN with the deduplication id after it, so it parses as an ARN of the topic's account.
         fifoDeduplicationCache.keySet()
                 .removeIf(key -> accountId.equals(AwsArnUtils.accountOrDefault(key, null)));
-        purgedAccounts.add(accountId);
         for (PendingRetry retry : pendingRetries) {
             if (accountId.equals(retry.delivery.accountId())) {
                 retry.cancel();

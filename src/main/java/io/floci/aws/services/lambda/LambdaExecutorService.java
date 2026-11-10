@@ -1,6 +1,7 @@
 package io.floci.aws.services.lambda;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.DelayedTaskScheduler;
@@ -53,7 +54,7 @@ import java.util.function.Supplier;
  * thread after the configured delay, as AWS waits one minute and then two.
  */
 @ApplicationScoped
-public class LambdaExecutorService implements Resettable {
+public class LambdaExecutorService implements Resettable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(LambdaExecutorService.class);
     /** Extra time for a newly started runtime to request its first invocation. */
@@ -87,6 +88,8 @@ public class LambdaExecutorService implements Resettable {
     /** Moved on by a reset so that retries still waiting from before it are dropped. */
     private final AtomicLong generation = new AtomicLong();
     private final Map<String, Long> deletions = new ConcurrentHashMap<>();
+    /** Moved on by an account reset so that the account's waiting retries are dropped. */
+    private final Map<String, Long> accountResets = new ConcurrentHashMap<>();
     private final ExecutorService asyncExecutor = new ThreadPoolExecutor(
             Math.max(4, Runtime.getRuntime().availableProcessors() * 2),
             Math.max(8, Runtime.getRuntime().availableProcessors() * 4),
@@ -304,7 +307,8 @@ public class LambdaExecutorService implements Resettable {
 
             AsyncEvent event = new AsyncEvent(fn, payload, requestId, chainDepth, invokedQualifier,
                     maxRetries, clock.millis() + maxEventAgeSeconds * 1000L, generation.get(),
-                    deletions.getOrDefault(functionKey(fn), 0L));
+                    deletions.getOrDefault(functionKey(fn), 0L),
+                    accountResets.getOrDefault(accountOf(fn), 0L));
             // The deletion count is read above, before this store check, and DeleteFunction moves the count
             // again after it removes the function from the store. So either this check sees the function
             // gone, or the count moves after the event's snapshot and stale() drops the event.
@@ -628,7 +632,17 @@ public class LambdaExecutorService implements Resettable {
 
     private boolean stale(AsyncEvent event) {
         return event.generation() != generation.get()
-                || event.deletions() != deletions.getOrDefault(functionKey(event.fn()), 0L);
+                || event.deletions() != deletions.getOrDefault(functionKey(event.fn()), 0L)
+                || event.accountResets() != accountResets.getOrDefault(accountOf(event.fn()), 0L);
+    }
+
+    private static String accountOf(LambdaFunction fn) {
+        return AwsArnUtils.parse(fn.getFunctionArn()).accountId();
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        accountResets.merge(accountId, 1L, Long::sum);
     }
 
     @PreDestroy
@@ -655,7 +669,7 @@ public class LambdaExecutorService implements Resettable {
 
     private record AsyncEvent(LambdaFunction fn, byte[] payload, String requestId, int chainDepth,
                               String invokedQualifier, int maxRetries, long expiresAtMs, long generation,
-                              long deletions) {}
+                              long deletions, long accountResets) {}
 
     private byte[] buildErrorPayload(String message, String errorType) {
         try {

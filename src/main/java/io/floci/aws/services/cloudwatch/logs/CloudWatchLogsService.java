@@ -1,6 +1,7 @@
 package io.floci.aws.services.cloudwatch.logs;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.Base64Url;
@@ -52,7 +53,7 @@ import java.util.regex.Pattern;
 import static io.floci.aws.services.cloudwatch.logs.MetricFilterRules.invalid;
 
 @ApplicationScoped
-public class CloudWatchLogsService implements ResourceProvider, Resettable {
+public class CloudWatchLogsService implements ResourceProvider, Resettable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(CloudWatchLogsService.class);
     private static final int MAX_REGEX_FILTERS_PER_LOG_GROUP = 5;
@@ -236,6 +237,15 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
     public void beforeReset() {
         resetting = true;
         clearEveryIndex();
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        eventIndexes.remove(accountId);
+        streamPageSnapshots.values().removeIf(snapshot -> accountId.equals(snapshot.account()));
+        synchronized (insightsQueries) {
+            insightsQueries.values().removeIf(query -> accountId.equals(query.account));
+        }
     }
 
     @Override
@@ -697,7 +707,7 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
                     groupKey(region, groupName), prefix == null ? "" : prefix,
                     byLastEventTime, descending,
                     result.stream().map(LogStream::getLogStreamName).toList(),
-                    clock.getAsLong()));
+                    clock.getAsLong(), indexAccount(null)));
             evictExpiredStreamPageSnapshots();
             token = encodeStreamPageToken(snapshotId, end);
         }
@@ -747,7 +757,8 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
     }
 
     private record StreamPageSnapshot(String groupKey, String prefix, boolean byLastEventTime,
-                                      boolean descending, List<String> streamNames, long createdAtMs) {}
+                                      boolean descending, List<String> streamNames, long createdAtMs,
+                                      String account) {}
 
     private static final long STREAM_PAGE_SNAPSHOT_TTL_MS = 15 * 60 * 1000;
 
@@ -1224,6 +1235,7 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
      * matches, so its {@code recordsMatched} is always zero.
      */
     private static final class QueryRecord {
+        private String account;
         private List<LinkedHashMap<String, String>> rows;
         private final long recordsScanned;
         private final long recordsMatched;
@@ -1244,6 +1256,11 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
             this.recordsMatched = recordsMatched;
             this.completeAtMs = completeAtMs;
             this.failureReason = failureReason;
+        }
+
+        QueryRecord ownedBy(String owner) {
+            account = owner;
+            return this;
         }
 
         /** A query whose string could not be fully evaluated: it never produces rows and ends up {@code Failed}. */
@@ -1339,7 +1356,8 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
             // A query containing syntax this engine cannot evaluate must not come back as a
             // "successful" empty or partial result set: fail it, so the caller can tell the
             // difference between "the filter matched nothing" and "the filter was never applied".
-            insightsQueries.put(queryId, QueryRecord.failed(gathered.size(), completeAtMs, parsedQuery.getUnsupportedReason()));
+            insightsQueries.put(queryId, QueryRecord.failed(gathered.size(), completeAtMs,
+                    parsedQuery.getUnsupportedReason()).ownedBy(indexAccount(null)));
             LOG.warnv("Logs Insights query {0} will fail: {1}", queryId, parsedQuery.getUnsupportedReason());
             return queryId;
         }
@@ -1348,7 +1366,8 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
         LogsInsightsQuery.Evaluation evaluation = parsedQuery.evaluate(gathered, effectiveLimit);
         List<LinkedHashMap<String, String>> rows = evaluation.rows();
 
-        insightsQueries.put(queryId, new QueryRecord(rows, gathered.size(), evaluation.recordsMatched(), completeAtMs));
+        insightsQueries.put(queryId, new QueryRecord(rows, gathered.size(), evaluation.recordsMatched(), completeAtMs)
+                .ownedBy(indexAccount(null)));
         LOG.infov("Logs Insights query {0}: scanned {1} event(s) across {2} group(s) -> {3} row(s)",
                 queryId, gathered.size(), distinctGroups.size(), rows.size());
         return queryId;

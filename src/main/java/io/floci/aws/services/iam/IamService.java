@@ -2,6 +2,7 @@ package io.floci.aws.services.iam;
 
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AccountPurgeable;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnShapes;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -121,7 +122,7 @@ import java.util.stream.Stream;
  */
 @Startup
 @ApplicationScoped
-public class IamService implements SessionAccountLookup, ResourceProvider, AccountPurgeable {
+public class IamService implements SessionAccountLookup, ResourceProvider, AccountPurgeable, AccountResettable {
 
     public static final String FEDERATION_TOKEN_SESSION_MESSAGE = sessionCredentialRefusal("GetFederationToken");
 
@@ -7068,6 +7069,11 @@ public class IamService implements SessionAccountLookup, ResourceProvider, Accou
      * Keeps the ids of the account's access keys, and of the sessions its principals opened, before they are deleted
      * with its records: {@link #purgedAccountOf} goes on naming the account a request that carries one is from.
      */
+    @Override
+    public void resetAccount(String accountId) {
+        // The account's credentials go with its stores. Recording them, as closing does, would refuse them for good.
+    }
+
     @Override
     public void purgeAccount(String accountId) {
         Map<String, String> purged = new HashMap<>();

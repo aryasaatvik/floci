@@ -1,6 +1,9 @@
 package io.floci.aws.services.lambda;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AccountActivity;
+import io.floci.aws.core.common.AccountResettable;
+import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.lambda.model.LambdaFunction;
 import io.floci.core.lifecycle.Resettable;
@@ -34,7 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * </ul>
  */
 @ApplicationScoped
-public class LambdaConcurrencyLimiter implements Resettable {
+public class LambdaConcurrencyLimiter implements Resettable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(LambdaConcurrencyLimiter.class);
     /** Tracks malformed ARNs already logged so the warn fires once per unique input. */
@@ -65,6 +68,9 @@ public class LambdaConcurrencyLimiter implements Resettable {
     private final Object reservedLock = new Object();
     private final int regionLimit;
     private final int unreservedMin;
+    /** Refuses invocations of an account while it is being reclaimed, and keeps it busy while one runs. */
+    @Inject
+    AccountActivity accountActivity = new AccountActivity();
 
     @Inject
     public LambdaConcurrencyLimiter(EmulatorConfig config) {
@@ -84,12 +90,41 @@ public class LambdaConcurrencyLimiter implements Resettable {
     }
 
     public Permit acquire(LambdaFunction fn) {
-        Integer r = fn.getReservedConcurrentExecutions();
-        String region = regionOf(fn.getFunctionArn());
-        if (r == null) {
-            return acquireUnreserved(region);
+        AccountActivity.Permit activity = accountActivity.beginWork(
+                AwsArnUtils.accountOrDefault(fn.getFunctionArn(), String.valueOf(fn.getAccountId())));
+        try {
+            Integer reserved = fn.getReservedConcurrentExecutions();
+            Permit capacity = reserved == null ? acquireUnreserved(regionOf(fn.getFunctionArn()))
+                    : acquireReserved(fn.getFunctionArn(), reserved);
+            return () -> {
+                capacity.close();
+                activity.close();
+            };
+        } catch (RuntimeException failure) {
+            activity.close();
+            throw failure;
         }
-        return acquireReserved(fn.getFunctionArn(), r);
+    }
+
+    @Override
+    public void checkAccountReset(String accountId) {
+        if (inflight.entrySet().stream().anyMatch(entry -> accountId.equals(
+                AwsArnUtils.accountOrDefault(entry.getKey(), null)) && entry.getValue().get() > 0)) {
+            throw new AwsException("ConflictException", "Wait for Lambda invocations before resetting account " + accountId, 409);
+        }
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        synchronized (reservedLock) {
+            for (ConcurrentHashMap<String, Integer> reservations : reservedByRegion.values()) {
+                for (String arn : Set.copyOf(reservations.keySet())) {
+                    if (accountId.equals(AwsArnUtils.accountOrDefault(arn, null))) {
+                        writeReserved(arn, null);
+                    }
+                }
+            }
+        }
     }
 
     private Permit acquireReserved(String key, int limit) {

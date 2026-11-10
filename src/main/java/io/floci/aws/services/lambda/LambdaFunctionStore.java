@@ -1,5 +1,6 @@
 package io.floci.aws.services.lambda;
 
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
@@ -21,7 +22,7 @@ import java.util.function.Predicate;
  * Wraps the storage backend for Lambda functions with region-aware key logic.
  */
 @ApplicationScoped
-public class LambdaFunctionStore implements Resettable {
+public class LambdaFunctionStore implements Resettable, AccountResettable {
 
     private final StorageBackend<String, LambdaFunction> backend;
     private final ConcurrentHashMap<String, LambdaFunction> urlIdIndex = new ConcurrentHashMap<>();
@@ -61,6 +62,19 @@ public class LambdaFunctionStore implements Resettable {
         all.forEach(this::indexFunction);
     }
 
+    @Override
+    public void resetAccount(String accountId) {
+        // A caller may still hold a record it resolved before the reset. Marking it deleted, as
+        // DeleteFunction does, keeps anything from starting for it.
+        listAll().stream()
+                .filter(function -> accountId.equals(
+                        AwsArnUtils.accountOrDefault(function.getFunctionArn(), function.getAccountId())))
+                .forEach(LambdaFunction::markDeleted);
+        urlIdIndex.values().removeIf(function -> accountId.equals(
+                AwsArnUtils.accountOrDefault(function.getFunctionArn(), function.getAccountId())));
+    }
+
+    @Override
     public void clear() {
         urlIdIndex.clear();
     }

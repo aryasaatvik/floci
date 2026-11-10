@@ -1,6 +1,7 @@
 package io.floci.aws.services.cloudwatch.metrics;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import io.floci.aws.core.common.AccountResettable;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.Digests;
@@ -72,7 +73,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 @ApplicationScoped
-public class CloudWatchMetricsService implements Resettable {
+public class CloudWatchMetricsService implements Resettable, AccountResettable {
 
     private static final Logger LOG = Logger.getLogger(CloudWatchMetricsService.class);
 
@@ -310,6 +311,11 @@ public class CloudWatchMetricsService implements Resettable {
         // Index first: a read skips a key whose datum is gone, but cannot find a datum without a key.
         metricKeys.removeBefore(namespace, cutoffSeconds);
         deleteInEveryAccount(metricStore, d -> namespace.equals(d.getNamespace()) && d.getTimestamp() < cutoffSeconds);
+    }
+
+    @Override
+    public void resetAccount(String accountId) {
+        metricKeys.removeAccount(accountId);
     }
 
     /** Drops the datapoints stamped before {@code cutoff} in every namespace and account. */
