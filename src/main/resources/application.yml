@@ -872,10 +872,12 @@ floci:
       enabled: true
     cloudwatchlogs:
       enabled: true
+      retention-seconds: ${FLOCI_CLOUDWATCH_LOGS_RETENTION_SECONDS:0} # emulator-wide log event age ceiling; 0 = none
       max-events-per-query: 10000
       max-stored-events: 20000
     cloudwatchmetrics:
       enabled: true
+      retention-seconds: ${FLOCI_CLOUDWATCH_METRICS_RETENTION_SECONDS:0} # emulator-wide datapoint age ceiling; 0 = none
       max-stored-datapoints: 100000
     paymentcryptography:
       enabled: true

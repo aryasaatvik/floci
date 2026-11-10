@@ -3127,6 +3127,10 @@ public interface EmulatorConfig extends FlociCoreConfig {
     }
 
     interface CloudWatchLogsServiceConfig {
+        /** Emulator-wide event age ceiling in seconds; 0 leaves each group's retention policy alone. */
+        @WithDefault("0")
+        long retentionSeconds();
+
         @WithDefault("true")
         boolean enabled();
 
@@ -3153,6 +3157,10 @@ public interface EmulatorConfig extends FlociCoreConfig {
     }
 
     interface CloudWatchMetricsServiceConfig {
+        /** Emulator-wide datapoint age ceiling in seconds; 0 keeps the existing retention. */
+        @WithDefault("0")
+        long retentionSeconds();
+
         @WithDefault("true")
         boolean enabled();
 

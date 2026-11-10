@@ -100,6 +100,18 @@ final class LogEventIndex {
         return keys;
     }
 
+    /** The keys of every group's events older than {@code cutoff}, oldest first. Removes nothing. */
+    List<String> olderThan(long cutoff) {
+        List<String> keys = new ArrayList<>();
+        for (Entry entry : oldestFirst) {
+            if (entry.timestamp() >= cutoff) {
+                break;
+            }
+            keys.add(entry.key());
+        }
+        return keys;
+    }
+
     /** Removes the event stored under {@code key}, if the index holds it. */
     void remove(String key) {
         Entry entry = byKey.remove(key);

@@ -36,6 +36,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -910,6 +911,47 @@ public class CloudWatchLogsService implements ResourceProvider, Resettable {
             index.remove(key);
         }
         LOG.debugv("Evicted {0} oldest log event(s) to stay within the {1}-event store ceiling", excess, maxStoredEvents);
+    }
+
+    /**
+     * Drops the events older than {@code cutoffMillis} in every account and group, whether or not the
+     * group has a retention policy.
+     */
+    public void deleteEventsBefore(long cutoffMillis) {
+        Set<String> accounts = new HashSet<>();
+        if (eventStore instanceof AccountAwareStorageBackend<LogEvent> aware) {
+            aware.forEachKeyInAllAccounts((account, key) -> accounts.add(account));
+        } else {
+            accounts.add("");
+        }
+        for (String account : accounts) {
+            deleteEventsBefore(account, cutoffMillis);
+        }
+    }
+
+    private void deleteEventsBefore(String account, long cutoffMillis) {
+        LogEventIndex index = eventIndex(account);
+        synchronized (index) {
+            refillIfStale(index, account);
+            List<String> expired = index.olderThan(cutoffMillis);
+            if (expired.isEmpty()) {
+                return;
+            }
+            boolean done = false;
+            try {
+                if (eventStore instanceof AccountAwareStorageBackend<LogEvent> aware) {
+                    aware.deleteAllAtomicallyForAccounts(Map.of(account, new HashSet<>(expired)));
+                } else {
+                    eventStore.deleteAllAtomically(new HashSet<>(expired));
+                }
+                expired.forEach(index::remove);
+                done = true;
+            } finally {
+                if (!done) {
+                    index.markStale();
+                }
+            }
+        }
     }
 
     /** The account's event index; every write to the account's events holds its monitor. */

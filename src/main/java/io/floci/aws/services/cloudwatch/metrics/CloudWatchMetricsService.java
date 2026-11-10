@@ -312,6 +312,14 @@ public class CloudWatchMetricsService implements Resettable {
         deleteInEveryAccount(metricStore, d -> namespace.equals(d.getNamespace()) && d.getTimestamp() < cutoffSeconds);
     }
 
+    /** Drops the datapoints stamped before {@code cutoff} in every namespace and account. */
+    public void deleteMetricDataBefore(Instant cutoff) {
+        long cutoffSeconds = cutoff.getEpochSecond();
+        // Index first, as in the per-namespace form.
+        metricKeys.removeBefore(cutoffSeconds);
+        deleteInEveryAccount(metricStore, d -> d.getTimestamp() < cutoffSeconds);
+    }
+
     /**
      * Drops the oldest {@code namespace} datapoints of every account holding more than {@code ceiling} of
      * them, down to nine tenths of it so that the next calls find nothing to sort. A service that writes

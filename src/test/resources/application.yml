@@ -308,9 +308,11 @@ floci:
       enabled: true
     cloudwatchlogs:
       enabled: true
+      retention-seconds: ${FLOCI_CLOUDWATCH_LOGS_RETENTION_SECONDS:0}
       max-events-per-query: 10000
     cloudwatchmetrics:
       enabled: true
+      retention-seconds: ${FLOCI_CLOUDWATCH_METRICS_RETENTION_SECONDS:0}
     paymentcryptography:
       enabled: true
     secretsmanager:
