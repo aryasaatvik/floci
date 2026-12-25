@@ -13,6 +13,7 @@ import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.core.storage.WriteProfile;
 import io.floci.aws.services.lambda.LambdaArnUtils;
+import io.floci.aws.services.lambda.LambdaExecutorService;
 import io.floci.aws.services.lambda.durable.DurableFunctionInvoker.DurableInvocationResult;
 import io.floci.aws.services.lambda.durable.DurableFunctionInvoker.ResolvedDurableTarget;
 import io.floci.aws.services.lambda.durable.model.DurableCheckpointReplay;
@@ -79,6 +80,12 @@ public class DurableExecutionService implements Resettable, AccountResettable {
      */
     static final int INVOCATION_RETRY_MAX_ATTEMPTS = 5;
     static final Duration INVOCATION_RETRY_DELAY = Duration.ofSeconds(1);
+    /**
+     * AWS retries a throttled invocation with exponential backoff until it runs or the execution
+     * times out, so a throttle is no crash. The delays double up to 30 times the first one.
+     */
+    static final int THROTTLE_RETRY_MAX_FACTOR = 30;
+    private static final int TOO_MANY_REQUESTS = 429;
     static final int ASYNC_PAYLOAD_LIMIT = 1024 * 1024;
     static final int SYNC_PAYLOAD_LIMIT = 6 * 1024 * 1024;
     static final int DEFAULT_PAGE_SIZE = 100;
@@ -648,6 +655,7 @@ public class DurableExecutionService implements Resettable, AccountResettable {
         long startedAt;
         DurableInvocationLogs logs;
         String logArn;
+        long previouslySeen;
         synchronized (lockFor(accountId, key)) {
             DurableExecution execution = store.getForAccount(accountId, key).orElse(null);
             if (execution == null || execution.isClosed() || launchGeneration != generation.get()
@@ -671,6 +679,7 @@ public class DurableExecutionService implements Resettable, AccountResettable {
                 LOG.warnv("Durable execution {0} cannot be invoked: {1}", execution.getExecutionArn(), e.getMessage());
             }
             // The event carries every operation, so the handler has now seen everything up to here.
+            previouslySeen = execution.getSeenSequence();
             execution.setSeenSequence(execution.getChangeSequence());
             logArn = execution.getExecutionArn();
             logs = logCaptures.get(logArn);
@@ -679,6 +688,7 @@ public class DurableExecutionService implements Resettable, AccountResettable {
             }
         }
         DurableInvocationResult result;
+        boolean throttled = false;
         if (target == null) {
             result = new DurableInvocationResult(null, null, "ResourceNotFoundException");
         } else {
@@ -686,7 +696,9 @@ public class DurableExecutionService implements Resettable, AccountResettable {
                 result = logs != null
                         ? invoker.invoke(target, payload, invocationId, traceId, true)
                         : invoker.invoke(target, payload, invocationId, traceId);
+                throttled = foundNoEnvironment(result);
             } catch (AwsException e) {
+                throttled = e.getHttpStatus() == TOO_MANY_REQUESTS;
                 result = new DurableInvocationResult(null, DurableWire.functionErrorPayload(
                         DurableErrorObject.of(e.getMessage(), e.getErrorCode())),
                         e.getErrorCode());
@@ -712,7 +724,13 @@ public class DurableExecutionService implements Resettable, AccountResettable {
             long endedAt = clock.millis();
             String requestId = result.requestId() != null ? result.requestId() : UUID.randomUUID().toString();
             execution.setCurrentInvocationId(null);
-            if (execution.isClosed()) {
+            if (throttled) {
+                // The handler never ran, so it has not seen the event and history has no invocation.
+                execution.setSeenSequence(previouslySeen);
+                if (!execution.isClosed()) {
+                    recordThrottle(execution, endedAt);
+                }
+            } else if (execution.isClosed()) {
                 DurableHistory.invocationCompleted(execution, startedAt, endedAt, requestId, null);
             } else if (result.functionError() != null) {
                 // The sweeper relaunches the invocation once its backoff has passed.
@@ -729,11 +747,27 @@ public class DurableExecutionService implements Resettable, AccountResettable {
         runEffects(effects);
     }
 
+    private boolean foundNoEnvironment(DurableInvocationResult result) {
+        return result.functionError() != null && LambdaExecutorService.ENVIRONMENT_TIMEOUT_ERROR_TYPE.equals(
+                errorFromLambdaPayload(result.payload(), result.functionError()).getErrorType());
+    }
+
+    /** Backs off without spending a crash attempt. The execution deadline bounds the retries. */
+    private void recordThrottle(DurableExecution execution, long endedAt) {
+        int throttles = execution.getConsecutiveThrottles();
+        int factor = Math.min(1 << Math.min(throttles, 5), THROTTLE_RETRY_MAX_FACTOR);
+        execution.setConsecutiveThrottles(throttles + 1);
+        execution.setNextInvocationAttemptAt(endedAt + invocationRetryDelayMillis * factor);
+        // The retry sees every change, so a wake-up that arrived during this attempt is spent.
+        execution.setReinvokeRequested(false);
+    }
+
     private void recordInvocationFailure(DurableExecution execution, DurableInvocationResult result, long startedAt,
                                          long endedAt, String requestId, List<Runnable> effects) {
         DurableErrorObject error = errorFromLambdaPayload(result.payload(), result.functionError());
         int failures = execution.getConsecutiveInvocationFailures() + 1;
         execution.setConsecutiveInvocationFailures(failures);
+        execution.setConsecutiveThrottles(0);
         DurableHistory.invocationCompleted(execution, startedAt, endedAt, requestId, error);
         if (failures >= INVOCATION_RETRY_MAX_ATTEMPTS) {
             close(execution, DurableExecutionStatus.FAILED, null, error, endedAt, effects);
@@ -747,6 +781,7 @@ public class DurableExecutionService implements Resettable, AccountResettable {
     private void recordHandlerResponse(DurableExecution execution, byte[] payload, long startedAt, long endedAt,
                                        String requestId, List<Runnable> effects) {
         execution.setConsecutiveInvocationFailures(0);
+        execution.setConsecutiveThrottles(0);
         DurableWire.HandlerResponse response = parseHandlerResponse(payload);
         String protocolError = protocolError(execution, response);
         if (protocolError != null) {

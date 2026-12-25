@@ -63,6 +63,8 @@ public class LambdaExecutorService implements Resettable, AccountResettable {
     private static final long THROTTLED_RETRY_FIRST_WAIT_MS = 1000;
     /** Each further wait of an attempt that keeps finding the concurrency in use doubles, up to this. */
     static final Duration THROTTLED_RETRY_MAX_WAIT = Duration.ofSeconds(30);
+    /** The error type of an invocation that never got one of the bounded physical environments. */
+    public static final String ENVIRONMENT_TIMEOUT_ERROR_TYPE = "Lambda.EnvironmentTimeout";
     /**
      * Retries run on virtual threads rather than the pool: once the pool's queue is full its
      * caller-runs fallback would run a whole attempt on the JDK's shared delay thread, which also
@@ -336,7 +338,7 @@ public class LambdaExecutorService implements Resettable, AccountResettable {
                 // The invocation never reached an environment, so it is not an init failure.
                 LOG.warnv("No physical environment for function {0}: {1}", fn.getFunctionName(), e.getMessage());
                 return new InvokeResult(200, "Unhandled",
-                        buildErrorPayload(e.getMessage(), "Lambda.EnvironmentTimeout"), null, requestId);
+                        buildErrorPayload(e.getMessage(), ENVIRONMENT_TIMEOUT_ERROR_TYPE), null, requestId);
             }
         } finally {
             permit.close();

@@ -4,6 +4,7 @@ import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.JacksonExceptions;
 import io.floci.aws.core.common.PaginatedResult;
+import io.floci.aws.services.lambda.LambdaExecutorService;
 import io.floci.aws.services.lambda.durable.DurableExecutionService.CheckpointResult;
 import io.floci.aws.services.lambda.durable.DurableExecutionService.ListRequest;
 import io.floci.aws.services.lambda.durable.DurableExecutionService.StartRequest;
@@ -570,6 +571,124 @@ class DurableExecutionServiceTest {
         assertEquals("RuntimeError", execution.getError().getErrorType());
         assertEquals(DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS,
                 eventTypes(execution).stream().filter("InvocationCompleted"::equals).count());
+    }
+
+    @Test
+    void aThrottledStartKeepsRetryingPastTheCrashLimitAndLeavesNoInvocationEvent() {
+        int throttles = DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS + 2;
+        for (int i = 0; i < throttles; i++) {
+            invoker.script(event -> throttled());
+        }
+        invoker.script(event -> succeeded("1"));
+
+        String arn = start("exec-1", "{}", false).getExecutionArn();
+        for (int i = 0; i < throttles; i++) {
+            assertEquals(DurableExecutionStatus.RUNNING, service.get(arn).getStatus());
+            service.sweep();
+        }
+
+        DurableExecution execution = service.get(arn);
+        assertEquals(DurableExecutionStatus.SUCCEEDED, execution.getStatus());
+        assertEquals(List.of("ExecutionStarted", "InvocationCompleted", "ExecutionSucceeded"), eventTypes(execution));
+    }
+
+    @Test
+    void aThrottledResumeShowsTheHandlerWhatItHasNotSeenYet() {
+        invoker.script(event -> {
+            checkpoint(event, token(event), List.of(waitStart("w1", 60)));
+            return pending();
+        });
+        for (int i = 0; i <= DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS; i++) {
+            invoker.script(event -> throttled());
+        }
+        invoker.script(event -> succeeded("1"));
+        String arn = start("exec-1", "{}", false).getExecutionArn();
+
+        clock.advance(Duration.ofSeconds(60));
+        for (int i = 0; i <= DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS + 1; i++) {
+            service.sweep();
+        }
+
+        assertEquals(DurableExecutionStatus.SUCCEEDED, service.get(arn).getStatus());
+        assertEquals("w1", invoker.events.getLast().get("UpdatedOperationIds").get(0).asString());
+    }
+
+    @Test
+    void anInvocationThatFindsNoEnvironmentIsThrottledRatherThanCrashed() {
+        for (int i = 0; i <= DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS; i++) {
+            invoker.script(event -> functionError("{\"errorMessage\":\"no environment\",\"errorType\":\""
+                    + LambdaExecutorService.ENVIRONMENT_TIMEOUT_ERROR_TYPE + "\"}"));
+        }
+        invoker.script(event -> succeeded("1"));
+
+        String arn = start("exec-1", "{}", false).getExecutionArn();
+        for (int i = 0; i <= DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS; i++) {
+            service.sweep();
+        }
+
+        assertEquals(DurableExecutionStatus.SUCCEEDED, service.get(arn).getStatus());
+    }
+
+    @Test
+    void throttlesNeitherSpendNorRestoreCrashAttempts() {
+        for (int i = 1; i < DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS; i++) {
+            invoker.script(event -> functionError("{\"errorMessage\":\"crash\",\"errorType\":\"RuntimeError\"}"));
+        }
+        invoker.script(event -> throttled());
+        invoker.script(event -> throttled());
+        invoker.script(event -> functionError("{\"errorMessage\":\"crash\",\"errorType\":\"RuntimeError\"}"));
+
+        String arn = start("exec-1", "{}", false).getExecutionArn();
+        for (int i = 0; i <= DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS; i++) {
+            assertEquals(DurableExecutionStatus.RUNNING, service.get(arn).getStatus());
+            service.sweep();
+        }
+
+        DurableExecution execution = service.get(arn);
+        assertEquals(DurableExecutionStatus.FAILED, execution.getStatus());
+        assertEquals("crash", execution.getError().getErrorMessage());
+        assertEquals(DurableExecutionService.INVOCATION_RETRY_MAX_ATTEMPTS,
+                eventTypes(execution).stream().filter("InvocationCompleted"::equals).count());
+    }
+
+    @Test
+    void throttleDelaysDoubleToACeilingUntilTheExecutionTimesOut() {
+        service = new DurableExecutionService(storage, MAPPER, clock, invoker, Runnable::run, Duration.ofSeconds(1));
+        invoker.executionTimeoutSeconds = 100;
+        for (int i = 0; i < 8; i++) {
+            invoker.script(event -> throttled());
+        }
+
+        String arn = start("exec-1", "{}", false).getExecutionArn();
+        int attempts = 1;
+        for (int delay : List.of(1, 2, 4, 8, 16, 30, 30)) {
+            // Every read moves the test clock by a millisecond, so the margin is wider than the reads.
+            clock.advance(Duration.ofSeconds(delay).minusMillis(500));
+            service.sweep();
+            assertEquals(attempts, invoker.events.size(), "relaunched before " + delay + " seconds");
+            clock.advance(Duration.ofMillis(500));
+            service.sweep();
+            assertEquals(++attempts, invoker.events.size(), "not relaunched after " + delay + " seconds");
+        }
+
+        clock.advance(Duration.ofSeconds(9));
+        service.sweep();
+        assertEquals(DurableExecutionStatus.TIMED_OUT, service.get(arn).getStatus());
+        assertEquals(attempts, invoker.events.size());
+    }
+
+    @Test
+    void aStopDuringAThrottledAttemptStands() {
+        invoker.script(event -> {
+            service.stop(event.get("DurableExecutionArn").asString(), null);
+            return throttled();
+        });
+
+        String arn = start("exec-1", "{}", false).getExecutionArn();
+        service.sweep();
+
+        assertEquals(List.of("ExecutionStarted", "ExecutionStopped"), eventTypes(service.get(arn)));
+        assertEquals(1, invoker.events.size());
     }
 
     @Test
@@ -1328,6 +1447,10 @@ class DurableExecutionServiceTest {
 
     private static DurableFunctionInvoker.DurableInvocationResult handlerResponse(String json) {
         return new DurableFunctionInvoker.DurableInvocationResult("req", json.getBytes(StandardCharsets.UTF_8), null);
+    }
+
+    private static DurableFunctionInvoker.DurableInvocationResult throttled() {
+        throw new AwsException("TooManyRequestsException", "Rate Exceeded.", 429);
     }
 
     private static DurableFunctionInvoker.DurableInvocationResult functionError(String json) {

@@ -370,7 +370,9 @@ background sweep, so an execution survives a restart of Floci. A function that r
 other than the `{Status, Result, Error}` envelope fails its execution with
 `Invalid Status in invocation output.` A function that throws is re-invoked four more times, after
 1, 2, 4 and 8 seconds, and then fails the execution with its error. AWS does the same over a few
-minutes.
+minutes. An invocation that is throttled, or finds no free container, never reached the function. It
+is retried after 1, 2, 4, 8 and 16 seconds and then every 30 seconds, until it runs or the execution
+times out, and it leaves no `InvocationCompleted` event.
 
 The operations under a child context closed without `ReplayChildren=true` are left out of the
 invocation event and `GetDurableExecutionState`, as the API reference describes.

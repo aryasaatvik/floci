@@ -53,6 +53,8 @@ public class DurableExecution {
     private Long currentInvocationStartedAt;
     private boolean reinvokeRequested;
     private int consecutiveInvocationFailures;
+    /** Attempts in a row that found no capacity. They set the backoff but never fail the execution. */
+    private int consecutiveThrottles;
     private Long nextInvocationAttemptAt;
     private DurableCheckpointReplay lastCheckpoint;
     /** Set on an execution a chained invoke started. Its close completes that operation of the parent. */
@@ -230,6 +232,9 @@ public class DurableExecution {
     public void setConsecutiveInvocationFailures(int consecutiveInvocationFailures) {
         this.consecutiveInvocationFailures = consecutiveInvocationFailures;
     }
+
+    public int getConsecutiveThrottles() { return consecutiveThrottles; }
+    public void setConsecutiveThrottles(int consecutiveThrottles) { this.consecutiveThrottles = consecutiveThrottles; }
 
     public Long getNextInvocationAttemptAt() { return nextInvocationAttemptAt; }
     public void setNextInvocationAttemptAt(Long nextInvocationAttemptAt) {
